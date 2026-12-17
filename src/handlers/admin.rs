@@ -294,6 +294,13 @@ async fn submit_health_probe(
                 }
             }
         }
+        // llama.cpp answers its own requests; a live process is the probe (the sender is
+        // dropped on return, which ends the caller's wait).
+        EngineHandleKind::LlamaCpp(llama) if llama.alive() => Ok(()),
+        EngineHandleKind::LlamaCpp(_) => Err(hg_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "llama-server has exited",
+        )),
         // R3 seams: no pipeline to probe yet. Report unavailable rather than
         // pretend the deep-health check ran for a kind we cannot generate from.
         EngineHandleKind::Embedding(_)

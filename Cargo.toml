@@ -82,6 +82,10 @@ roxmltree = "0.21"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
 
+# HTTP client to the local llama-server of the optional llama.cpp backend (src/llamacpp.rs).
+# Already in the lock file through axum.
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+
 # Stream combinators: flat_map, map, etc.
 # Used in chat handler to expand one StreamEvent into multiple SSE frames
 futures-util = "0.3"
@@ -209,6 +213,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
 ] }
 # The C runtime's `signal(SIGABRT, ..)`: the crash handler reports `abort()` (std::terminate).
 libc = "0.2"

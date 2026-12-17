@@ -29,6 +29,7 @@ mod handlers;
 pub mod image_util;
 pub mod in_flight;
 pub mod keep_specials;
+pub mod llamacpp;
 pub mod log_ring;
 pub mod metrics;
 pub mod model_completeness;
@@ -211,8 +212,22 @@ pub fn create_router_with_extension(
         .route("/metrics", get(metrics_handler))
         .route("/v1/models", get(models_list))
         .route("/v1/models/{id}", get(model_retrieve))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/completions", post(completions))
+        // A loaded llama.cpp model (NVIDIA, GGUF) is answered by its llama-server; the layer
+        // passes every other request through.
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(axum::middleware::from_fn_with_state(
+                state.model_manager.clone(),
+                llamacpp::proxy,
+            )),
+        )
+        .route(
+            "/v1/completions",
+            post(completions).layer(axum::middleware::from_fn_with_state(
+                state.model_manager.clone(),
+                llamacpp::proxy,
+            )),
+        )
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         // Ollama-compatible typed decisions (System One, Ollama v0.35.0 wire format).

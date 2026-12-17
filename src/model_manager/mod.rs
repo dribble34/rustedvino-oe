@@ -704,6 +704,7 @@ fn sort_for_listing(models: &mut [ModelInfo]) {
     });
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts about one model
 struct ModelRecord {
     state: ModelState,
     /// The running load's result slot while a load is in its blocking engine construction
@@ -730,6 +731,8 @@ struct ModelRecord {
     last_used: Instant,
     /// VRAM estimate from config. `0.0` means unknown (skip gating).
     vram_gb: f64,
+    /// GGUF weights served by llama.cpp (`crate::llamacpp`), read at registration.
+    llama: bool,
     /// KV cache pool actually allocated at load time (GB).
     /// Set by `execute_load`; used by the L0 prompt-length gate.
     kv_cache_gb: f64,
@@ -1179,6 +1182,10 @@ impl ModelRecord {
     /// (2026-09-29), which made NPU + GPU co-residency on a UMA box depend on
     /// the moment's free RAM.
     fn needs_kv_pool(&self) -> bool {
+        // llama.cpp sizes its own cache: the model's `vram_gb` covers everything it uses.
+        if self.llama {
+            return false;
+        }
         match self.configured_kind {
             ModelKind::TextGen => !is_npu_device(&self.device),
             ModelKind::Vision => true,
@@ -5360,6 +5367,7 @@ impl ModelManager {
             thread: None,
             last_used: Instant::now(),
             vram_gb: entry.vram_gb,
+            llama: crate::llamacpp::is_gguf_dir(&self.config.models_dir.join(model_id)),
             kv_cache_gb: 0.0,
             kv_requested_gb: None,
             kv_clamped_by: None,
@@ -6963,6 +6971,7 @@ impl ModelManager {
                     // eviction ordering until after a successful load_model().
                     last_used: Instant::now(),
                     vram_gb: vram_estimate,
+                    llama: crate::llamacpp::is_gguf_dir(&model_dir),
                     kv_cache_gb: 0.0,
                     kv_requested_gb: None,
                     kv_clamped_by: None,
@@ -7445,7 +7454,8 @@ impl ModelManager {
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7493,7 +7503,8 @@ impl ModelManager {
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7583,7 +7594,8 @@ impl ModelManager {
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7619,7 +7631,8 @@ impl ModelManager {
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7652,7 +7665,8 @@ impl ModelManager {
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::ImageGen(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7711,7 +7725,8 @@ impl ModelManager {
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::Reranking(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7761,7 +7776,8 @@ impl ModelManager {
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
-            | EngineHandleKind::Decision(_) => Err(wrong(kind)),
+            | EngineHandleKind::Decision(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(wrong(kind)),
         }
     }
 
@@ -7794,7 +7810,8 @@ impl ModelManager {
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::Tts(_)
             | EngineHandleKind::ImageGen(_)
-            | EngineHandleKind::Reranking(_) => Err(Self::not_a_decision_model(model_id)),
+            | EngineHandleKind::Reranking(_)
+            | EngineHandleKind::LlamaCpp(_) => Err(Self::not_a_decision_model(model_id)),
         }
     }
 
@@ -15185,6 +15202,33 @@ impl ModelManager {
     // the one record a panicking writer was mid-mutation on. We log the
     // recovery at WARN so a poisoned lock stays loud — it is still a
     // should-never-happen bug the operator must investigate.
+
+    /// Whether any loaded model runs through llama.cpp (cheap test before reading a body).
+    pub(crate) fn has_llama_models(&self) -> bool {
+        self.read_models("has_llama_models")
+            .values()
+            .any(|r| matches!(r.handle, Some(EngineHandleKind::LlamaCpp(_))))
+    }
+
+    /// The llama.cpp process serving `model_id`, with the model's request settings, if it is one
+    /// and is loaded. Counts as a use for the eviction order.
+    pub(crate) fn llama_model(&self, model_id: &str) -> Option<crate::llamacpp::LlamaModel> {
+        let mut models = self.write_models("llama_handle");
+        let record = models.get_mut(model_id)?;
+        if record.state != ModelState::Ready {
+            return None;
+        }
+        let Some(EngineHandleKind::LlamaCpp(handle)) = &record.handle else {
+            return None;
+        };
+        let handle = handle.clone();
+        record.last_used = Instant::now();
+        Some(crate::llamacpp::LlamaModel {
+            handle,
+            sampling: record.sampling_profile(),
+            thinking_budget: record.thinking_budget_tokens,
+        })
+    }
 
     fn read_models(&self, ctx: &str) -> RwLockReadGuard<'_, HashMap<String, ModelRecord>> {
         self.models.read().unwrap_or_else(|e| {

@@ -3415,6 +3415,16 @@ async fn chat_completions_run(
             // chat. Point the caller at the right endpoint with a 400 rather than
             // a misleading 501.
             // R4/G3 and the R3 seams: kinds chat does not serve (`chat_kind_refusal`).
+            // The route layer (`llamacpp::proxy`) answers a loaded llama.cpp model before
+            // this handler; only a load that finished during this request gets here.
+            EngineHandleKind::LlamaCpp(_) => {
+                return openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("model '{}' has just been loaded; send the request again", req.model),
+                    "server_error",
+                    None,
+                );
+            }
             EngineHandleKind::Embedding(_)
             | EngineHandleKind::Stt(_)
             | EngineHandleKind::Tts(_)

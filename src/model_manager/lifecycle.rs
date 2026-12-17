@@ -845,6 +845,9 @@ impl EngineFactory for OvEngineFactory {
         model_dir: &Path,
         kind: ModelKind,
     ) -> crate::model_completeness::CompletenessReport {
+        if kind == ModelKind::TextGen && crate::llamacpp::is_gguf_dir(model_dir) {
+            return crate::model_completeness::CompletenessReport::default();
+        }
         crate::model_completeness::check(model_dir, kind)
     }
 
@@ -989,6 +992,12 @@ impl EngineFactory for OvEngineFactory {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(device);
+
+        // GGUF weights: llama.cpp manages its own cache, so none of the OpenVINO setup applies.
+        if crate::llamacpp::is_gguf_dir(model_path) {
+            let (handle, thread) = crate::llamacpp::load(model_path, model_id, device)?;
+            return Ok((EngineHandleKind::LlamaCpp(handle), thread));
+        }
 
         // Effective prefix-caching flag for this model: the per-model override,
         // else the global flag.

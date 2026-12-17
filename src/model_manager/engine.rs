@@ -327,6 +327,9 @@ pub enum EngineHandleKind {
     Reranking(RerankingHandle),
     /// Decision engine (`/v1/systemone`).
     Decision(DecisionHandle),
+    /// A `llama-server` child process serving a GGUF text model on an NVIDIA card
+    /// (`crate::llamacpp`). Its requests are passed through, not run by the chat handler.
+    LlamaCpp(crate::llamacpp::LlamaHandle),
 }
 
 impl EngineHandleKind {
@@ -347,7 +350,7 @@ impl EngineHandleKind {
     #[must_use]
     pub fn kind(&self) -> ModelKind {
         match self {
-            Self::TextGen(_) | Self::NpuTextGen(_) => ModelKind::TextGen,
+            Self::TextGen(_) | Self::NpuTextGen(_) | Self::LlamaCpp(_) => ModelKind::TextGen,
             Self::Vision(_) => ModelKind::Vision,
             Self::Embedding(_) => ModelKind::Embedding,
             Self::Stt(_) => ModelKind::Stt,
@@ -373,6 +376,7 @@ impl EngineHandleKind {
             // still waits for the thread (`aborts_on_shutdown` stays `false`): the vision encode
             // and prefill before the first chunk cannot be interrupted.
             Self::Vision(h) => h.request_shutdown(),
+            Self::LlamaCpp(h) => h.request_shutdown(),
             _ => {}
         }
         // NpuTextGen: no explicit shutdown flag — channel drop on thread exit suffices.
@@ -400,7 +404,8 @@ impl EngineHandleKind {
             | Self::Tts(_)
             | Self::ImageGen(_)
             | Self::Reranking(_)
-            | Self::Decision(_) => None,
+            | Self::Decision(_)
+            | Self::LlamaCpp(_) => None,
         }
     }
 
@@ -425,6 +430,7 @@ impl EngineHandleKind {
             Self::ImageGen(h) => h,
             Self::Reranking(h) => h,
             Self::Decision(h) => h,
+            Self::LlamaCpp(h) => h,
         }
     }
 }

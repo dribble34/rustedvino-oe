@@ -137,6 +137,45 @@ CUDA/cuDNN library or a plugin built for another OpenVINO release).
   and `kv_precision` do not apply.
 * `speculative` — refused for NVIDIA targets and drafts, with the reason.
 
+## GGUF models through llama.cpp (optional)
+
+An alternative for text models on NVIDIA cards, and much faster than the plugin in the one
+comparison made. A model folder that holds a `.gguf` file and no OpenVINO IR runs in a
+`llama-server` child process. RustedVINO loads, unloads and budgets it, and passes
+`/v1/chat/completions` and `/v1/completions` through to it.
+
+1. Get a CUDA build of [llama.cpp](https://github.com/ggml-org/llama.cpp/releases).
+2. Put `llama.json` next to `rustedvino` (not in a model folder):
+
+```json
+{
+  "server": "C:/llm/llama.cpp/llama-server.exe",
+  "args": { "my-model": ["-c", "65536"] }
+}
+```
+
+   Without `server`, `llama.cpp/llama-server` next to the binary is used.
+3. Add the model. `--vram-gb` must cover **everything** llama.cpp puts on the card (weights,
+   context and buffers); the size on disk is usually wrong:
+
+```powershell
+rv add my-model --device NVIDIA --vram-gb 8.5 --kind text_gen
+```
+
+Limits of this path:
+
+* llama.cpp's chat template and reasoning split apply; `reasoning_parser` and `chat_template` do not.
+* Sampling: the request's values, then the model's `sampling` config, are sent to llama.cpp; what
+  neither states comes from `llama.json` or llama.cpp's defaults (the 1.1 repetition-penalty net is
+  not added, and the profile `rv add` prints as "greedy" is not what runs when nothing is set).
+* Thinking: `enable_thinking`, `reasoning_effort`, `thinking_budget_tokens` and the model's default
+  budget work. An effort level the template lacks moves to the next one up. A spent budget ends the
+  thinking and the model then answers (on `OpenVINO` the reply ends with no answer).
+* Token and latency metrics are not counted for these requests.
+* `/tokenize`, `/detokenize`, realtime voice, embeddings and vision are not served.
+* An `on_demand` model answers the request that triggered the load with 503; send it again.
+* If `llama-server` exits, requests get 502 until the model is unloaded and loaded again.
+
 ## Troubleshooting
 
 | Symptom | Cause |
