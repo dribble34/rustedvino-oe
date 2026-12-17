@@ -1,6 +1,14 @@
 // ============================================================
 // src/npu_engine.rs — NPU LLM engine thread (lnl-a)
 // ============================================================
+// Also the engine of a text model on an NVIDIA device (`crate::nvidia`): the
+// OpenVINO NVIDIA plugin has no PagedAttention, so continuous batching cannot
+// run there and GenAI's SDPA stateful LLMPipeline does — the same single-stream
+// shape as the NPU's, minus the fixed compiled shape (`NpuShape::dynamic`).
+// Everything below that says "NPU" about the static shape, MAX_PROMPT_LEN or
+// the Level Zero cache is NPU-only; the threading, admission and streaming are
+// shared.
+//
 // Same architecture as vlm_engine.rs but for the static LLMPipeline:
 //   - One dedicated OS thread per NPU LLM model
 //   - Commands arrive via an mpsc channel (capacity 8)
@@ -111,7 +119,30 @@ impl NpuShape {
             kv_capacity: npu_kv_capacity(max_prompt_len, min_response_len),
         }
     }
+
+    /// The "shape" of a dynamic-shape stateful pipeline (an NVIDIA device): nothing is
+    /// compiled to a fixed size and the KV cache grows with the context. The prompt gate
+    /// enforces the configured `max_prompt_len` when there is one (the knob that bounds how
+    /// much device memory one long prompt can take), else the model's native context window
+    /// (`config.json`), else [`DYNAMIC_FALLBACK_MAX_PROMPT_LEN`]. `kv_capacity` 0: no static
+    /// cache to fill, so a generation only ends on a stop, EOS or `max_tokens`, and the
+    /// concurrent-admission check has no pool to charge.
+    #[must_use]
+    pub fn dynamic(max_prompt_len: Option<u32>, native_context: Option<usize>) -> Self {
+        Self {
+            max_prompt_len: max_prompt_len
+                .map(|v| v as usize)
+                .or(native_context)
+                .unwrap_or(DYNAMIC_FALLBACK_MAX_PROMPT_LEN),
+            kv_capacity: 0,
+        }
+    }
 }
+
+/// The prompt ceiling of a dynamic-shape stateful pipeline whose model states no context
+/// window and whose config sets no `max_prompt_len`: a common context size, so a runaway
+/// prompt is refused with a clean 400 instead of exhausting device memory.
+pub const DYNAMIC_FALLBACK_MAX_PROMPT_LEN: usize = 32_768;
 
 // ── Commands ─────────────────────────────────────────────────────────────────
 
@@ -158,6 +189,9 @@ pub(crate) enum NpuCommand {
 pub struct NpuHandle {
     tx: Sender<NpuCommand>,
     model_id: Arc<str>,
+    /// The `OpenVINO` device the pipeline runs on: `NPU...`, or an NVIDIA device
+    /// (`crate::nvidia`) running the same single-stream engine without a static shape.
+    device: Arc<str>,
     /// Admission-gate permits — `cap` of them. Mirrors `cb_engine::EngineHandle`'s
     /// `sem` field exactly.
     sem: Arc<Semaphore>,
@@ -196,6 +230,34 @@ impl NpuHandle {
         &self.model_id
     }
 
+    /// The `OpenVINO` device the pipeline runs on.
+    #[must_use]
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// The pipeline is the NPU's static one (fixed compiled shape, no presence/frequency
+    /// penalties), not the dynamic-shape SDPA pipeline an NVIDIA device runs.
+    #[must_use]
+    pub fn on_npu(&self) -> bool {
+        self.device.to_ascii_uppercase().starts_with("NPU")
+    }
+
+    /// The prompt gate's name in logs, metrics and the over-limit message: `"npu"` for the
+    /// NPU's compiled ceiling, `"stateful"` for the context limit of a dynamic-shape pipeline.
+    #[must_use]
+    pub fn gate_name(&self) -> &'static str {
+        if self.on_npu() { "npu" } else { "stateful" }
+    }
+
+    /// Test seam: the same handle on another device.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_device(mut self, device: &str) -> Self {
+        self.device = Arc::from(device);
+        self
+    }
+
     /// Longest prompt (in tokens) the resident pipeline was compiled to
     /// accept — what the chat handler's prompt gate enforces.
     #[must_use]
@@ -225,6 +287,7 @@ impl NpuHandle {
         Self {
             tx,
             model_id: Arc::from(model_id),
+            device: Arc::from("NPU"),
             sem: Arc::new(Semaphore::new(cap)),
             cap,
             queue_timeout: Duration::from_secs(30),
@@ -247,6 +310,7 @@ impl NpuHandle {
         Self {
             tx,
             model_id: Arc::from(model_id),
+            device: Arc::from("NPU"),
             sem: Arc::new(Semaphore::new(cap)),
             cap,
             queue_timeout: Duration::from_millis(queue_timeout_ms),
@@ -409,17 +473,19 @@ pub fn spawn_npu_engine(
     let liveness = crate::stall_watch::EngineLiveness::new();
     let liveness_engine = liveness.clone();
 
+    let device_arc: Arc<str> = Arc::from(device.as_str());
+    let engine_label = if device.to_ascii_uppercase().starts_with("NPU") {
+        "NPU engine thread started"
+    } else {
+        "single-stream LLM engine thread started (SDPA stateful pipeline)"
+    };
     let thread = std::thread::Builder::new()
         .name(format!("npu-engine-{model_id_owned}"))
         .spawn(move || {
             // W6a: own altstack so a stack overflow here is still reported.
             #[cfg(target_os = "linux")]
             crate::crash_handler::prepare_engine_thread();
-            tracing::info!(
-                model_id = model_id_owned,
-                device,
-                "NPU engine thread started"
-            );
+            tracing::info!(model_id = model_id_owned, device, "{engine_label}");
             // 0.9.1 S1: however this thread exits (shutdown, panic), it is not left busy.
             let _idle_on_exit = liveness_engine.idle_on_drop();
             while let Some(cmd) = rx.blocking_recv() {
@@ -469,6 +535,7 @@ pub fn spawn_npu_engine(
         NpuHandle {
             tx,
             model_id: model_id_arc,
+            device: device_arc,
             sem,
             cap: NPU_CHANNEL_CAP,
             queue_timeout,
@@ -564,6 +631,7 @@ pub(crate) fn spawn_mock_npu(model_id: &str) -> (NpuHandle, std::thread::JoinHan
         NpuHandle {
             tx,
             model_id: Arc::from(model_id),
+            device: Arc::from("NPU"),
             sem,
             cap: NPU_CHANNEL_CAP,
             queue_timeout: Duration::from_secs(30),
@@ -1264,6 +1332,39 @@ mod tests {
             4,
             "stopped before any send"
         );
+    }
+
+    #[test]
+    fn dynamic_shape_prefers_config_then_native_then_fallback() {
+        assert_eq!(
+            NpuShape::dynamic(Some(4096), Some(131_072)),
+            NpuShape {
+                max_prompt_len: 4096,
+                kv_capacity: 0
+            }
+        );
+        assert_eq!(
+            NpuShape::dynamic(None, Some(131_072)).max_prompt_len,
+            131_072
+        );
+        assert_eq!(
+            NpuShape::dynamic(None, None).max_prompt_len,
+            DYNAMIC_FALLBACK_MAX_PROMPT_LEN
+        );
+        // No static cache: a long generation is never cut as `Length` by the shape.
+        assert_eq!(NpuShape::dynamic(None, None).kv_capacity, 0);
+    }
+
+    #[test]
+    fn handle_device_decides_npu_rules_and_gate_name() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let npu = NpuHandle::from_sender(tx, "m");
+        assert!(npu.on_npu());
+        assert_eq!(npu.gate_name(), "npu");
+        let nvidia = npu.with_device("NVIDIA.1");
+        assert!(!nvidia.on_npu());
+        assert_eq!(nvidia.gate_name(), "stateful");
+        assert_eq!(nvidia.device(), "NVIDIA.1");
     }
 
     #[test]

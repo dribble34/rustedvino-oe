@@ -131,13 +131,14 @@ pub fn espeak_cli(voice: &str, text: &str) -> anyhow::Result<String> {
 /// # Errors
 /// espeak-ng missing from PATH, exiting non-zero, or not answering in time.
 pub(crate) fn run_espeak(voice: &str, text: &str, needed_by: &str) -> anyhow::Result<String> {
-    let mut cmd = std::process::Command::new("espeak-ng");
+    let mut cmd = std::process::Command::new(espeak_program());
     cmd.args(["-v", voice, "-q", "--ipa"]);
     let out = run_with_deadline(cmd, text.as_bytes(), ESPEAK_TIMEOUT).map_err(|e| match e {
         ChildError::Spawn(e) => anyhow::anyhow!(
             "running espeak-ng: {e} — {needed_by} need espeak-ng installed and on PATH (from \
-             your system's package manager or espeak-ng's own releases); it runs as a separate \
-             program, never linked"
+             your system's package manager or espeak-ng's own releases; on Windows its installer's \
+             %ProgramFiles%\\eSpeak NG is found without PATH); it runs as a separate program, \
+             never linked"
         ),
         ChildError::Io(e) => anyhow::anyhow!("talking to espeak-ng: {e}"),
         ChildError::TimedOut(d) => anyhow::anyhow!(
@@ -152,6 +153,32 @@ pub(crate) fn run_espeak(voice: &str, text: &str, needed_by: &str) -> anyhow::Re
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The espeak-ng program: `espeak-ng` from `PATH`. On Windows, when `PATH` has none, the
+/// directory espeak-ng's own installer uses (`%ProgramFiles%\eSpeak NG`), which it does not put
+/// on `PATH`; the program finds its voice data next to itself there.
+fn espeak_program() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let on_path = std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("espeak-ng.exe").is_file()));
+        if !on_path {
+            let installed = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|base| {
+                    std::path::Path::new(&base)
+                        .join("eSpeak NG")
+                        .join("espeak-ng.exe")
+                })
+                .find(|exe| exe.is_file());
+            if let Some(exe) = installed {
+                return exe;
+            }
+        }
+    }
+    std::path::PathBuf::from("espeak-ng")
 }
 
 /// Why [`run_with_deadline`] produced no output.

@@ -2321,6 +2321,7 @@ fn pull_with_yes_and_no_server_downloads_and_says_how_to_register_later() {
 /// `Command::output`, retried while the kernel says "text file busy": a parallel test thread
 /// may be forking while this test still has the just-written executable open for writing, and
 /// the forked child holds that fd until its own `exec`. The race is in the test harness only.
+#[cfg(unix)] // only the Unix-only tests below run helpers this way
 fn output_retrying_busy(c: &mut Command) -> std::process::Output {
     for _ in 0..50 {
         match c.output() {
@@ -2334,6 +2335,7 @@ fn output_retrying_busy(c: &mut Command) -> std::process::Output {
 }
 
 /// `spawn`, retried while the just-copied executable is still busy (another test's fork).
+#[cfg(unix)] // only the Unix-only tests below run helpers this way
 fn spawn_retrying_busy(c: &mut Command) -> std::process::Child {
     for _ in 0..50 {
         match c.spawn() {

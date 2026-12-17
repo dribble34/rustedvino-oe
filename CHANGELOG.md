@@ -6,6 +6,30 @@ All notable changes to RustedVINO are recorded here. The format follows
 semver claim). Full release notes, with measurements and download instructions, are on each
 [GitHub release](https://github.com/Jermalk/rustedvino-oe/releases).
 
+## [Unreleased] — Windows and NVIDIA
+
+### Added
+- **Native Windows build** (`x86_64-pc-windows-msvc`): `build.rs` compiles the bridge with MSVC,
+  generates `openvino_genai.lib` from the wheel's DLL, and stages the OpenVINO runtime DLLs (and
+  `plugins.xml`) for `cargo run` / `cargo test`. `scripts\rv-cargo.ps1` (build env) and
+  `scripts\stage-windows.ps1` (self-contained folder). CI: `.github/workflows/windows.yml`.
+  See WINDOWS.md.
+- **Windows process handling**: console stop events (Ctrl-C/Break, close, logoff, shutdown) and a
+  named stop event `Local\RustedVINO-stop-<pid>` replace `SIGTERM`; `--supervise` on Windows
+  (stdin end-of-file stops the worker; NTSTATUS exit codes named in the log); a crash reporter
+  (SEH filter + `SIGABRT`, module+offset stack walk); memory figures from
+  `GlobalMemoryStatusEx` / `K32GetProcessMemoryInfo`.
+- **`rv start` / `rv stop` / `rv restart` on Windows**: detached launch, the named stop event,
+  port / PID-file / process-list discovery, random admin key from the system RNG. `rv pull` and
+  `rv-pull` handle Ctrl-C on Windows. Piper/Kokoro find espeak-ng in `%ProgramFiles%\eSpeak NG`.
+- **NVIDIA GPUs** through the OpenVINO NVIDIA plugin (Linux and Windows): `NVIDIA*` devices are
+  classified as discrete GPUs (tier Heavy), with memory and UUID matching from NVML (loaded at
+  run time). Text models run on the single-stream stateful `LLMPipeline` with SDPA (the plugin has
+  no PagedAttention), vision models on the SDPA `VLMPipeline`; `max_prompt_len` is the prompt
+  gate there. Speculative decoding on NVIDIA is refused at config validation with the reason. A
+  startup warning names why an NVIDIA card is not usable (plugin not registered, or its load
+  error). `scripts/register-nvidia-plugin.py` registers the plugin in `plugins.xml`. See NVIDIA.md.
+
 ## [0.9.2] — 2026-12-03
 
 ### Upgrade notes from 0.9.1

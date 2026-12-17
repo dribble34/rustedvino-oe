@@ -33,10 +33,20 @@ pub struct Ctx {
     pub res: Resolved,
     /// Admin API client (bearer = the admin key, when there is one).
     pub api: Api,
-    /// Supervisor PID file (`RV_PID_FILE`, default `/tmp/rv.pid`).
+    /// PID file `rv start` writes (`RV_PID_FILE`, default `/tmp/rv.pid`; on
+    /// Windows `%TEMP%\rv.pid`).
     pub pid_file: PathBuf,
     /// `--json` was given.
     pub json: bool,
+}
+
+/// Where `rv start` records the server's PID when `RV_PID_FILE` is unset.
+fn default_pid_file() -> PathBuf {
+    if cfg!(windows) {
+        std::env::temp_dir().join("rv.pid")
+    } else {
+        PathBuf::from("/tmp/rv.pid")
+    }
 }
 
 impl Ctx {
@@ -48,8 +58,7 @@ impl Ctx {
     pub fn new(common: &Common, style: Style) -> anyhow::Result<Self> {
         let res = resolve(&Inputs::from_process(common.port, common.admin_key.clone()))?;
         let api = Api::new(res.base_url(), res.admin_key.clone())?;
-        let pid_file = std::env::var_os("RV_PID_FILE")
-            .map_or_else(|| PathBuf::from("/tmp/rv.pid"), PathBuf::from);
+        let pid_file = std::env::var_os("RV_PID_FILE").map_or_else(default_pid_file, PathBuf::from);
         Ok(Self {
             style,
             host: hostname(),

@@ -4,7 +4,8 @@
 //! (`GET /v1/admin/models`), which is authoritative and identical on every OS.
 //! The OS probes below are the fallback for servers that do not report it, and
 //! for "something holds the port but is not answering". They exist on Linux
-//! only; elsewhere the fallback honestly says it cannot tell.
+//! (`/proc`) and Windows (Toolhelp and the TCP table, see `crate::win`);
+//! elsewhere the fallback honestly says it cannot tell.
 
 use std::path::Path;
 
@@ -91,10 +92,62 @@ pub fn probe(port: u16, pid_file: &Path) -> ProcState {
 
 /// Whether `pid` was started with `RUSTEDVINO_CONFIG` equal to `config` (which
 /// `rv start` always sets). Tells "my server, still loading models" apart from
-/// another server on the same machine. `false` when it cannot be read.
+/// another server on the same machine. `false` when it cannot be read. Linux
+/// reads the process's environment; Windows cannot read another process's
+/// environment, so there it is the config `rv start` recorded under the PID in
+/// `pid_file` ([`pid_file_text`]).
 #[must_use]
-pub fn runs_config(pid: u32, config: &Path) -> bool {
-    platform::runs_config(pid, config)
+pub fn runs_config(pid: u32, config: &Path, pid_file: &Path) -> bool {
+    platform::runs_config(pid, config, pid_file)
+}
+
+/// What `rv start` writes to the PID file: the PID, and on Windows the config
+/// on a second line (see [`runs_config`]). Elsewhere the PID alone, the format
+/// every earlier rv and `scripts/rv` read.
+#[must_use]
+pub fn pid_file_text(pid: u32, config: &Path) -> String {
+    if cfg!(windows) {
+        format!("{pid}\n{}\n", canonical(config).display())
+    } else {
+        pid.to_string()
+    }
+}
+
+/// `(pid, config)` from a PID file [`pid_file_text`] wrote; the config is
+/// `None` in a PID-only file.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_pid_file(pid_file: &Path) -> Option<(u32, Option<std::path::PathBuf>)> {
+    let text = std::fs::read_to_string(pid_file).ok()?;
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse().ok()?;
+    let config = lines
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(std::path::PathBuf::from);
+    Some((pid, config))
+}
+
+/// `path` with symlinks and `.`/`..` resolved when it exists, else as given.
+fn canonical(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Windows: whether `pid` is one of a `--supervise` pair: a server process
+/// whose child is a server (the supervisor) or whose parent is one (its
+/// worker). Windows cannot read another process's command line without
+/// reading its memory, so the process tree stands in for `--supervise`.
+#[cfg(windows)]
+#[must_use]
+pub fn in_supervised_pair(pid: u32) -> bool {
+    platform::in_supervised_pair(pid)
+}
+
+/// Windows: whether `name` is the server's executable file name.
+#[cfg(windows)]
+#[must_use]
+pub fn is_server_exe_name(name: &str) -> bool {
+    platform::is_server_name(name)
 }
 
 #[cfg(target_os = "linux")]
@@ -131,7 +184,7 @@ mod platform {
         SERVER_NAMES.contains(&base)
     }
 
-    pub fn runs_config(pid: u32, config: &Path) -> bool {
+    pub fn runs_config(pid: u32, config: &Path, _pid_file: &Path) -> bool {
         let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
             return false;
         };
@@ -272,7 +325,132 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod platform {
+    use std::path::Path;
+
+    use super::{ProcState, Source};
+    use crate::win::{self, Process};
+
+    /// Slack between the server's start and `rv start` writing the PID file
+    /// (whole seconds on both sides, so one second of rounding each).
+    const PID_FILE_SLACK_SECS: u64 = 2;
+
+    /// The server's executable file names: `rustedvino.exe` (a source build or
+    /// a Windows bundle) or `rustedvino-bin.exe`. Windows file names compare
+    /// without regard to case.
+    pub fn is_server_name(exe: &str) -> bool {
+        ["rustedvino.exe", "rustedvino-bin.exe"]
+            .iter()
+            .any(|n| exe.eq_ignore_ascii_case(n))
+    }
+
+    fn server_in(procs: &[Process], pid: u32) -> bool {
+        procs
+            .iter()
+            .any(|p| p.pid == pid && is_server_name(&p.exe_name))
+    }
+
+    fn parent_in(procs: &[Process], pid: u32) -> Option<u32> {
+        procs.iter().find(|p| p.pid == pid).map(|p| p.parent)
+    }
+
+    /// The supervisor above `pid`: its parent, when that is a server too.
+    fn server_parent(procs: &[Process], pid: u32) -> Option<u32> {
+        parent_in(procs, pid).filter(|pp| *pp != pid && server_in(procs, *pp))
+    }
+
+    /// The worker below `pid`: a server process `pid` created.
+    fn server_child(procs: &[Process], pid: u32) -> Option<u32> {
+        procs
+            .iter()
+            .filter(|p| p.parent == pid && p.pid != pid && is_server_name(&p.exe_name))
+            .map(|p| p.pid)
+            .min()
+    }
+
+    pub fn parent_pid(pid: u32) -> Option<u32> {
+        parent_in(&win::processes(), pid)
+    }
+
+    pub fn is_server_pid(pid: u32) -> bool {
+        server_in(&win::processes(), pid)
+    }
+
+    pub fn in_supervised_pair(pid: u32) -> bool {
+        let procs = win::processes();
+        server_in(&procs, pid)
+            && (server_parent(&procs, pid).is_some() || server_child(&procs, pid).is_some())
+    }
+
+    /// The config `rv start` recorded for `pid` in the PID file is `config`, and
+    /// `pid` is not younger than the file (a younger process reuses a PID of a
+    /// server that has exited since: Windows hands PIDs out again quickly).
+    pub fn runs_config(pid: u32, config: &Path, pid_file: &Path) -> bool {
+        let Some((recorded_pid, Some(recorded))) = super::read_pid_file(pid_file) else {
+            return false;
+        };
+        if recorded_pid != pid || recorded != super::canonical(config) {
+            return false;
+        }
+        let file_age = std::fs::metadata(pid_file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(0, |d| d.as_secs());
+        win::uptime_secs(pid).is_some_and(|up| up + PID_FILE_SLACK_SECS >= file_age)
+    }
+
+    /// The top server process when the PID file is absent or stale: one
+    /// without a server above it (a supervisor, or an unsupervised server).
+    fn discover_main_pid(procs: &[Process]) -> Option<u32> {
+        let servers: Vec<u32> = procs
+            .iter()
+            .filter(|p| is_server_name(&p.exe_name))
+            .map(|p| p.pid)
+            .collect();
+        servers
+            .iter()
+            .copied()
+            .find(|p| server_parent(procs, *p).is_none())
+            .or_else(|| servers.iter().copied().min())
+    }
+
+    pub fn probe(port: u16, pid_file: &Path) -> ProcState {
+        let procs = win::processes();
+        // The listening socket belongs to the worker; a supervisor is its parent.
+        if let Some(port_pid) = win::pid_listening_on(port).filter(|p| server_in(&procs, *p)) {
+            let parent = server_parent(&procs, port_pid);
+            let main = parent.unwrap_or(port_pid);
+            return ProcState {
+                alive: true,
+                main_pid: Some(main),
+                worker_pid: parent.map(|_| port_pid),
+                source: Source::Port,
+                uptime_secs: win::uptime_secs(main),
+            };
+        }
+        let from_file = super::read_pid_file(pid_file)
+            .map(|(pid, _)| pid)
+            .filter(|p| server_in(&procs, *p));
+        let (pid, source) = match from_file {
+            Some(p) => (p, Source::PidFile),
+            None => match discover_main_pid(&procs) {
+                Some(p) => (p, Source::Scan),
+                None => return ProcState::not_found(),
+            },
+        };
+        ProcState {
+            alive: true,
+            main_pid: Some(pid),
+            worker_pid: server_child(&procs, pid),
+            source,
+            uptime_secs: win::uptime_secs(pid),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod platform {
     use std::path::Path;
 
@@ -286,7 +464,7 @@ mod platform {
         false
     }
 
-    pub fn runs_config(_pid: u32, _config: &Path) -> bool {
+    pub fn runs_config(_pid: u32, _config: &Path, _pid_file: &Path) -> bool {
         false
     }
 
@@ -329,6 +507,48 @@ mod tests {
             server_report(&serde_json::json!({"server": {"pid": -1}})),
             None
         );
+    }
+
+    #[test]
+    fn the_pid_file_holds_the_pid_and_on_windows_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, "{}").expect("config");
+        let pid_file = dir.path().join("rv.pid");
+        std::fs::write(&pid_file, pid_file_text(4242, &config)).expect("pid file");
+        let (pid, recorded) = read_pid_file(&pid_file).expect("parses");
+        assert_eq!(pid, 4242);
+        if cfg!(windows) {
+            assert_eq!(recorded, Some(canonical(&config)));
+        } else {
+            // Unchanged format: the PID alone, as earlier rv and scripts/rv write and read it.
+            assert_eq!(std::fs::read_to_string(&pid_file).expect("read"), "4242");
+            assert_eq!(recorded, None);
+        }
+        std::fs::write(&pid_file, "not a pid\n").expect("pid file");
+        assert_eq!(read_pid_file(&pid_file), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_probe_sees_the_port_holder_and_the_recorded_config() {
+        // This test process is not a server, so the port scan must not take it for one.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        assert_eq!(crate::win::pid_listening_on(port), Some(std::process::id()));
+        assert!(!platform::is_server_pid(std::process::id()));
+        assert!(platform::is_server_name("RustedVINO.EXE"));
+        assert!(!platform::is_server_name("rustedvino-x.exe"));
+        // runs_config: the recorded config and a process at least as old as the file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, "{}").expect("config");
+        let pid_file = dir.path().join("rv.pid");
+        let me = std::process::id();
+        std::fs::write(&pid_file, pid_file_text(me, &config)).expect("pid file");
+        assert!(runs_config(me, &config, &pid_file));
+        assert!(!runs_config(me, &dir.path().join("other.json"), &pid_file));
+        assert!(!runs_config(me + 4, &config, &pid_file));
     }
 
     #[cfg(target_os = "linux")]

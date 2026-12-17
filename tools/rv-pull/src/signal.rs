@@ -32,9 +32,43 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
-/// Installs the SIGINT + SIGTERM + SIGHUP handlers. Elsewhere a no-op: Ctrl-C then kills the process,
-/// which leaves a `.part` that the next run resumes.
+/// Windows: Ctrl-C and Ctrl-Break (the keys, like SIGINT: a second one exits at once) and a closed
+/// console window (like SIGHUP). The system runs this on a thread of its own, so it may block and
+/// exit freely.
+#[cfg(windows)]
+unsafe extern "system" fn on_console_event(kind: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
+    match kind {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+            STOP.store(true, Ordering::Relaxed);
+            if INTS.fetch_add(1, Ordering::Relaxed) >= 1 {
+                std::process::exit(7);
+            }
+            1
+        }
+        CTRL_CLOSE_EVENT => {
+            // The system ends the process once this returns (or after about 5 s): hold it for
+            // most of that, so the download loop can flush the `.part` and print the rerun line.
+            STOP.store(true, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Installs the SIGINT + SIGTERM + SIGHUP handlers (Windows: the console control handler for
+/// Ctrl-C, Ctrl-Break and a closed console window). Elsewhere a no-op: Ctrl-C then kills the
+/// process, which leaves a `.part` that the next run resumes.
 pub fn install() {
+    #[cfg(windows)]
+    {
+        // SAFETY: registers a handler routine of the signature the system calls; it touches
+        // only atomics, sleeps, or ends the process.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), 1);
+        }
+    }
     #[cfg(unix)]
     {
         let handler = on_signal as extern "C" fn(libc::c_int);

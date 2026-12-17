@@ -107,6 +107,14 @@ fn prompt_too_long_error(
              length of {max_prompt_tokens} tokens; shorten the prompt or raise the \
              model's max_prompt_len"
         )
+    } else if gate == "stateful" {
+        // The single-stream SDPA pipeline of an NVIDIA device: no pool, the limit is the
+        // model's max_prompt_len or its native context window.
+        format!(
+            "prompt is {token_count} tokens — exceeds this model's prompt limit of \
+             {max_prompt_tokens} tokens (its max_prompt_len, or its native context window); \
+             shorten the prompt or raise the model's max_prompt_len"
+        )
     } else {
         let message = kv_gate_refusal_message(token_count, max_prompt_tokens, detail);
         match breakdown {
@@ -581,11 +589,12 @@ pub(crate) async fn gate_npu_prompt(
     prompt: &str,
 ) -> Result<(), Box<Response>> {
     let max_prompt_len = npu.max_prompt_len();
-    gate_prompt_bytes(npu.model_id(), "npu", prompt, max_prompt_len)?;
+    let gate = npu.gate_name();
+    gate_prompt_bytes(npu.model_id(), gate, prompt, max_prompt_len)?;
     match npu.count_tokens(prompt.to_owned()).await {
         Ok(count) if count > max_prompt_len => Err(Box::new(prompt_too_long_error(
             npu.model_id(),
-            "npu",
+            gate,
             count,
             max_prompt_len,
             None,

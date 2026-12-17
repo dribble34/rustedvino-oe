@@ -816,8 +816,8 @@ pub fn engines_started() -> bool {
 /// are kept (more telling). A GPU-poisoned run that otherwise succeeded exits 75 (`main` maps an
 /// error to 1/78 even then). Destructors run only for an exit before the mark — config errors
 /// found before preload, a port clash, the device-query flags; a config-fatal raised during model
-/// construction (e.g. an unregistered preload model) is after it and leaves via `_exit(78)`. Unix
-/// only: see the non-Unix [`exit_without_destructors`].
+/// construction (e.g. an unregistered preload model) is after it and leaves via `_exit(78)`
+/// (`TerminateProcess` on Windows, see [`exit_without_destructors`]).
 #[must_use]
 pub fn exit_decision(
     normal_code: u8,
@@ -922,6 +922,55 @@ pub fn config_fatal(e: &anyhow::Error) -> anyhow::Error {
 /// Set by the supervisor on the worker it spawns. A worker without it has no
 /// one to restart it, so it stays up (degraded, and says so) instead of exiting.
 pub const SUPERVISED_ENV: &str = "RUSTEDVINO_SUPERVISED";
+
+/// Set (to `1`) by the supervisor on the worker it spawns on Windows, where there is no `SIGTERM`
+/// and no `PR_SET_PDEATHSIG`: the worker's stdin is then a pipe whose write end only the
+/// supervisor holds, and end-of-file on it is the stop request (see [`watch_stop_pipe`]). The
+/// supervisor closes it to stop the worker; the kernel closes it when the supervisor dies, even
+/// by `TerminateProcess`, so an orphaned worker drains and exits instead of serving on unwatched
+/// (the MR-5d guarantee, Windows edition). Internal, not user-facing.
+pub const STOP_PIPE_ENV: &str = "RUSTEDVINO_STOP_PIPE";
+
+/// When [`STOP_PIPE_ENV`] is set, starts a thread that reads stdin until end-of-file (or an
+/// error) and then calls [`request_shutdown`] — the graceful drain, as `SIGTERM` is on Unix.
+/// Anything written to the pipe is ignored; only its closing counts. Returns whether the
+/// watcher runs. Platform-independent (the supervisor uses it on Windows only), so it is
+/// testable everywhere.
+pub fn watch_stop_pipe() -> bool {
+    if std::env::var_os(STOP_PIPE_ENV).is_none_or(|v| v.is_empty() || v == "0") {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("stop-pipe".to_owned())
+        .spawn(|| {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0_u8; 256];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "supervisor stop pipe unreadable");
+                        break;
+                    }
+                }
+            }
+            tracing::warn!(
+                "supervisor stop pipe closed (stop requested, or the supervisor is gone) — \
+                 draining and shutting down"
+            );
+            request_shutdown();
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "could not start the supervisor stop-pipe watcher");
+            false
+        }
+    }
+}
 
 /// Set by the supervisor on the worker it spawns: a fresh random token per spawn that admits the
 /// supervisor's probe of [`crate::WATCHDOG_PATH`] whatever the admin-key setup is. Without it the
@@ -1290,10 +1339,40 @@ pub fn exit_without_destructors(code: u8) -> ! {
     unsafe { libc::_exit(i32::from(code)) }
 }
 
-/// Non-Unix fallback: a normal exit. `process::exit` runs the C++ static destructors, so on Windows
-/// the D-01 / D-04 S7 protection does not exist yet — every exit there behaves like returning from
-/// `main` (known issue, D-04 S9).
-#[cfg(not(unix))]
+/// Windows: `TerminateProcess` on this process, the counterpart of `_exit`. `ExitProcess` (what
+/// `process::exit` and returning from `main` end in) sends `DLL_PROCESS_DETACH` to every loaded DLL,
+/// which runs the `OpenVINO` / `GenAI` / plugin C++ static destructors — the D-01 race. Termination
+/// skips that notification entirely, so D-01 / D-04 S7 hold on Windows too. Same [`EXIT_QUIESCE`]
+/// wait and stdio flush first; the exit code is `code`.
+#[cfg(windows)]
+pub fn exit_without_destructors(code: u8) -> ! {
+    use std::io::Write as _;
+    std::thread::sleep(EXIT_QUIESCE);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `GetCurrentProcess` returns a constant pseudo-handle (no resource to free) and
+    // `TerminateProcess` on it ends this process; neither touches Rust state. Skipping destructors
+    // is the intent (D-01, D-04 S7), as with `_exit` on Unix.
+    let ok = unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            u32::from(code),
+        )
+    };
+    if ok != 0 {
+        // Termination is under way and this thread is part of it; never fall through to a
+        // destructor-running exit while the kernel finishes.
+        loop {
+            std::thread::park();
+        }
+    }
+    // Could not terminate (never seen): a normal exit is better than none.
+    std::process::exit(i32::from(code))
+}
+
+/// Fallback for targets that are neither Unix nor Windows: a normal exit, which runs the C++ static
+/// destructors (no D-01 / D-04 S7 protection there).
+#[cfg(not(any(unix, windows)))]
 pub fn exit_without_destructors(code: u8) -> ! {
     std::process::exit(i32::from(code))
 }
@@ -1800,9 +1879,11 @@ fn load_keys_file_for_boot(keys_path: &Path) -> anyhow::Result<(crate::AuthConfi
 /// pre-T6.1 behaviour, not a new failure mode.
 ///
 /// `tokio::signal::unix` does not exist on Windows (E0433 on the MSVC
-/// target), so the SIGTERM arm is Unix-only. On Windows, ctrl-C alone covers
-/// foreground operation; the SCM stop event funnels into the same drain path
-/// when the service wrapper lands.
+/// target), so the SIGTERM arm is Unix-only. On Windows its place is taken by
+/// the console's stop events ([`windows_stop_events`]): Ctrl-Break, closing
+/// the console window, logoff and system shutdown; the named stop event
+/// `rv stop` sets (`win_stop`) and the supervisor's stop pipe
+/// ([`watch_stop_pipe`]) arrive through [`request_shutdown`].
 async fn shutdown_signal() {
     // CRASH COURSE — why not `?` here: this future is handed to axum as a
     // plain `Future<Output = ()>`; it has no Result to propagate into. A
@@ -1829,7 +1910,9 @@ async fn shutdown_signal() {
     // CRASH COURSE — cfg on an expression: both `sigterm` bindings have the
     // same name, but only one exists per platform. The select! below refers
     // to whichever survived compilation — no runtime branch, no dead code.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let sigterm = windows_stop_events();
+    #[cfg(not(any(unix, windows)))]
     let sigterm = std::future::pending::<()>();
     // A signal seen here raises the shared flag too, so `shutdown_requested` holds on the
     // tokio-handler fallback path as well (idempotent; wakes the other waiters).
@@ -1837,6 +1920,47 @@ async fn shutdown_signal() {
         () = ctrl_c => request_shutdown(),
         () = sigterm => request_shutdown(),
         () = wait_for_flag(&SHUTDOWN_REQUEST, &SHUTDOWN_REQUESTED) => {},
+    }
+}
+
+/// Windows' stand-ins for `SIGTERM`: resolves on the first console stop event — Ctrl-Break,
+/// closing the console window, logoff, system shutdown. Each is installed on its own; one that
+/// cannot be installed is logged and never resolves, so the others still work. (The named stop
+/// event `rv stop` sets is created once at startup, `win_stop::install`, and arrives through
+/// [`request_shutdown`].)
+///
+/// Windows gives a process about 5 s after closing its console window (and after a logoff or
+/// shutdown event) before it ends it — without destructors, so a model load or a long
+/// generation is cut short, not corrupted. Prefer Ctrl-C / Ctrl-Break or `rv stop`, which get the
+/// full drain.
+#[cfg(windows)]
+async fn windows_stop_events() {
+    use tokio::signal::windows as console;
+    /// Several tasks wait on [`shutdown_signal`]; the event is logged once.
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    macro_rules! console_event {
+        ($install:expr, $what:literal) => {
+            async {
+                match $install {
+                    Ok(mut stream) => {
+                        stream.recv().await;
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            tracing::warn!(event = $what, "console stop event received — draining");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, event = $what, "failed to install console handler");
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+    }
+    tokio::select! {
+        () = console_event!(console::ctrl_break(), "ctrl-break") => {},
+        () = console_event!(console::ctrl_close(), "console closed") => {},
+        () = console_event!(console::ctrl_logoff(), "logoff") => {},
+        () = console_event!(console::ctrl_shutdown(), "system shutdown") => {},
     }
 }
 

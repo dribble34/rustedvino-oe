@@ -261,6 +261,8 @@ unsafe extern "C" {
         out_size: usize,
     ) -> std::ffi::c_int;
 
+    fn ov_plugin_check(device: *const std::ffi::c_char) -> std::ffi::c_int;
+
     fn ov_get_openvino_version(out: *mut std::ffi::c_char, out_size: usize) -> std::ffi::c_int;
     fn ov_get_genai_version(out: *mut std::ffi::c_char, out_size: usize) -> std::ffi::c_int;
 
@@ -358,9 +360,39 @@ pub fn device_property(device: &str, key: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..nul_pos]).into_owned())
 }
 
+/// Why the `OpenVINO` plugin behind `device` (e.g. `"NVIDIA"`) does not load, or `None` when it
+/// loads. The plugin's own error: "not registered" when no plugin claims the name, otherwise
+/// the library or dependency that failed (`ov::Core::get_versions` in the bridge). Only for a
+/// diagnosis after the device inventory came back without the device: loading a plugin is not
+/// free (the NVIDIA one initialises CUDA).
+#[must_use]
+pub fn plugin_load_error(device: &str) -> Option<String> {
+    let c_device = CString::new(device).ok()?;
+    // SAFETY: `c_device` is a valid NUL-terminated string alive for the call; the bridge only
+    // reads it.
+    let ret = unsafe { ov_plugin_check(c_device.as_ptr()) };
+    (ret != 0).then(|| one_line_ov_error(&crate::ov_pipeline::last_error()))
+}
+
+/// An `OpenVINO` exception's text on one line, without the `Exception from <file>:<line>:`
+/// header lines it starts with (the reason is on the lines after them).
+fn one_line_ov_error(text: &str) -> String {
+    let parts: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Exception from "))
+        .collect();
+    if parts.is_empty() {
+        text.trim().to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
 /// The linked `OpenVINO GenAI` build-number string (e.g. `"2026.4.1.0-3408-ab01d1771e4"`), or
-/// `None` when the bridge cannot tell (Windows, or any bridge error). Cached after the first
-/// call. Together with [`openvino_version`] it keys the exact capacity model and the ratchet.
+/// `None` when the bridge cannot tell (any bridge error). Read from `GenAI`'s exported C symbol
+/// `get_version` on Linux and Windows alike. Cached after the first call. Together with
+/// [`openvino_version`] it keys the exact capacity model and the ratchet.
 #[must_use]
 pub fn genai_version() -> Option<String> {
     static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1169,6 +1201,26 @@ impl Drop for OvCbEngine {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    #[test]
+    fn ov_errors_lose_their_location_header() {
+        let raw = "Exception from src/inference/src/cpp/core.cpp:77:\nCannot load library \"x.so\": \
+                   x.so: file too short\n";
+        assert_eq!(
+            super::one_line_ov_error(raw),
+            "Cannot load library \"x.so\": x.so: file too short"
+        );
+        assert_eq!(super::one_line_ov_error("plain"), "plain");
+    }
+
+    /// Through the bridge: a device no plugin is registered for is an error with a reason (not
+    /// "loads"), and the CPU plugin (built into every `OpenVINO`) loads.
+    #[test]
+    fn plugin_load_error_names_an_unregistered_device() {
+        let err = super::plugin_load_error("RVNOSUCHDEVICE").expect("no such plugin");
+        assert!(err.contains("no OpenVINO plugin is registered"), "{err}");
+        assert_eq!(super::plugin_load_error("CPU"), None);
+    }
+
     use super::{
         FinishReason, OvCbEngine, OvGenParamsC, StepCtx, TextCbCtx, c_void, decode_trampoline,
         finish_from_code, openvino_version, ov_gen_params_size, step_trampoline, utf8_or_lossy,
@@ -1214,9 +1266,8 @@ mod tests {
         );
     }
 
-    /// `genai_version` reports the linked `GenAI` build on Linux (the exact-capacity model and the
-    /// ratchet are keyed by it) and is stable across calls.
-    #[cfg(not(windows))]
+    /// `genai_version` reports the linked `GenAI` build (the exact-capacity model and the ratchet
+    /// are keyed by it) and is stable across calls — on Windows too, where it used to be unknown.
     #[test]
     fn genai_version_is_stable_and_nonempty() {
         let first = super::genai_version();

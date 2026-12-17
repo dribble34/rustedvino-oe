@@ -180,7 +180,15 @@ fn shield(child: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: the console sends Ctrl-C to every process attached to it, the helper included, which
+/// then stops cleanly; rv only has to outlive it to pass on its exit code. Set after the spawn, so
+/// the helper does not inherit the ignore flag.
+#[cfg(windows)]
+fn shield(child: Option<u32>) {
+    crate::win::ignore_ctrl_c(child.is_some());
+}
+
+#[cfg(not(any(unix, windows)))]
 fn shield(_child: Option<u32>) {}
 
 /// What `rv pull` says when the helper is missing (one sentence; exit [`HELPER_MISSING`]).

@@ -308,6 +308,8 @@ pub enum EngineHandleKind {
     /// The single-stream NPU text-generation engine (`npu_engine`).
     /// Uses the static `LLMPipeline` (not CB); requires a channel-wise int4 IR.
     /// `ModelKind` is still `TextGen` — NPU is a placement/execution distinction.
+    /// Also a text model on an NVIDIA device: the same engine over `GenAI`'s SDPA stateful
+    /// pipeline (no `PagedAttention` in the NVIDIA plugin, so no CB), with no static shape.
     NpuTextGen(NpuHandle),
     /// The single-stream vision-language engine (`vlm_engine`).
     Vision(VlmHandle),
@@ -330,10 +332,11 @@ pub enum EngineHandleKind {
 impl EngineHandleKind {
     /// The engine is the NPU text pipeline. The one place the sampling resolver's NPU
     /// rule (no operator presence/frequency penalty there) learns it, for chat, legacy
-    /// completions and realtime alike (0.9.1 V5).
+    /// completions and realtime alike (0.9.1 V5). The same single-stream engine on an NVIDIA
+    /// device is not: its SDPA pipeline samples with `GenAI`'s full sampler, penalties included.
     #[must_use]
     pub fn is_npu(&self) -> bool {
-        matches!(self, Self::NpuTextGen(_))
+        matches!(self, Self::NpuTextGen(h) if h.on_npu())
     }
 
     /// The [`ModelKind`] of the wrapped engine.
@@ -542,7 +545,9 @@ mod v5_npu_flag_tests {
     #[test]
     fn is_npu_is_true_only_for_the_npu_text_engine() {
         let (npu, _t1) = crate::npu_engine::spawn_mock_npu("npu-m");
-        assert!(EngineHandleKind::NpuTextGen(npu).is_npu());
+        assert!(EngineHandleKind::NpuTextGen(npu.clone()).is_npu());
+        // The same engine on an NVIDIA device runs GenAI's full sampler: not the NPU rule.
+        assert!(!EngineHandleKind::NpuTextGen(npu.with_device("NVIDIA")).is_npu());
         let (vlm, _t2) = crate::vlm_engine::spawn_mock_vlm("vlm-m");
         assert!(!EngineHandleKind::Vision(vlm).is_npu());
         let (tx, _rx) = tokio::sync::mpsc::channel(1);

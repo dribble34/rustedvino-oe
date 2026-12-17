@@ -142,6 +142,26 @@ static bool spec_names_cpu(const char* device) {
     return device && std::string(device).find("CPU") != std::string::npos;
 }
 
+// True when a device spec targets the OpenVINO NVIDIA plugin (openvino_contrib's CUDA backend):
+// "NVIDIA", "NVIDIA.1", or a HETERO / MULTI / AUTO list naming one. That plugin has no
+// PagedAttention (so no continuous batching: text and vision models get GenAI's SDPA stateful
+// pipelines) and its config parser throws on any key it does not know (KV_CACHE_PRECISION,
+// DYNAMIC_QUANTIZATION_GROUP_SIZE, the NPU's MAX_PROMPT_LEN), so none of those reach it.
+// Same test as crate::nvidia::is_nvidia_device on the Rust side.
+static bool spec_names_nvidia(const char* device) {
+    if (!device) return false;
+    std::string d(device);
+    for (char& c : d) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return d.find("NVIDIA") != std::string::npos;
+}
+
+// GenAI's switch between its PagedAttention (continuous batching) and SDPA (stateful)
+// implementations of LLMPipeline / VLMPipeline (ov::genai SDPA_BACKEND).
+static constexpr const char* kAttentionBackend = "ATTENTION_BACKEND";
+static constexpr const char* kSdpaBackend = "SDPA";
+
 static bool kv_precision_type(const char* kv_cache_precision, bool cpu, ov::element::Type& out) {
     if (!kv_cache_precision || kv_cache_precision[0] == '\0') return false;
     const std::string p(kv_cache_precision);
@@ -190,14 +210,29 @@ typedef int (*OvTokenCallback)(const char* token, size_t len, void* user_data);
 ///                   cache. On NPU this stores a weightless compiled blob (default
 ///                   CACHE_MODE): measured ~6 s cached load vs 30.7 s cold for an
 ///                   8B int4 model on Lunar Lake, identical output.
+///
+/// On an NVIDIA device (the OpenVINO NVIDIA plugin) the pipeline is GenAI's SDPA
+/// StatefulLLMPipeline (ATTENTION_BACKEND=SDPA: the plugin has no PagedAttention, and
+/// asking for it would cost a failed compile before GenAI's own fallback), and the NPU-only
+/// MAX_PROMPT_LEN / MIN_RESPONSE_LEN are never passed (the plugin rejects unknown keys).
 OvPipelineHandle ov_pipeline_create(const char* model_path, const char* device,
                                      uint32_t max_prompt_len, uint32_t min_response_len,
                                      const char* ov_cache_dir) {
     s_last_error[0] = '\0';
+    if (!model_path) { set_error("null model_path"); return nullptr; }
+    if (!device)     { set_error("null device");     return nullptr; }
     try {
+        const bool nvidia = spec_names_nvidia(device);
+        if (nvidia) {
+            max_prompt_len = 0;
+            min_response_len = 0;
+        }
         const bool has_cache_dir = ov_cache_dir && ov_cache_dir[0] != '\0';
-        if (max_prompt_len > 0 || min_response_len > 0 || has_cache_dir) {
+        if (max_prompt_len > 0 || min_response_len > 0 || has_cache_dir || nvidia) {
             ov::AnyMap props;
+            if (nvidia) {
+                props.emplace(kAttentionBackend, std::string(kSdpaBackend));
+            }
             if (has_cache_dir) {
                 props.emplace(ov::cache_dir(std::string(ov_cache_dir)));
             }
@@ -783,6 +818,16 @@ OvCbHandle ov_cb_create(const char* model_path,
     s_last_props.clear();
     if (!model_path) { set_error("null model_path"); return nullptr; }
     if (!device)     { set_error("null device");     return nullptr; }
+    // Continuous batching compiles the model with PagedAttention, which the OpenVINO NVIDIA
+    // plugin does not implement: say so instead of failing deep inside the compile. The Rust
+    // side routes NVIDIA text models to ov_pipeline_create (SDPA) and refuses NVIDIA drafts.
+    if (spec_names_nvidia(device) ||
+        (draft_model_path && draft_model_path[0] != '\0' && spec_names_nvidia(draft_device))) {
+        set_error("continuous batching needs PagedAttention, which the OpenVINO NVIDIA plugin "
+                  "does not implement: an NVIDIA device runs the single-stream SDPA pipeline "
+                  "(no speculative decoding)");
+        return nullptr;
+    }
     try {
         ov::genai::SchedulerConfig sched;
         if (max_num_seqs > 0)    sched.max_num_seqs = max_num_seqs;
@@ -1418,6 +1463,36 @@ int ov_device_property(const char* device, const char* key,
     }
 }
 
+/// Loads the plugin behind `device` (e.g. "NVIDIA") without compiling anything:
+/// `ov::Core::get_versions(device)` loads the plugin library, so it raises the error
+/// `get_available_devices()` swallows: a plugins.xml entry whose library is missing, a plugin
+/// whose own dependencies (CUDA, cuDNN, cuTENSOR) fail to resolve, or one built against another
+/// OpenVINO. A device name no plugin is registered for is no error there (an empty map,
+/// verified on 2026.4.1); it is one here.
+///
+/// Returns 0 when the plugin loads, -1 with the reason via ov_last_error() when it does not.
+int ov_plugin_check(const char* device) {
+    if (!device) {
+        set_error("ov_plugin_check: null device");
+        return -1;
+    }
+    try {
+        ov::Core core;
+        if (core.get_versions(device).empty()) {
+            set_error((std::string("no OpenVINO plugin is registered for device ") + device +
+                       " (no plugins.xml entry next to the OpenVINO runtime library)").c_str());
+            return -1;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unknown exception in ov_plugin_check");
+        return -1;
+    }
+}
+
 /// Writes the running `OpenVINO` runtime's build-number string (e.g.
 /// `"2026.2.1-19140-c01cd93e24d"`) into `out` — `ov::get_openvino_version()`'s
 /// `buildNumber` field. Static for the process lifetime (no `Core` instance
@@ -1441,25 +1516,32 @@ int ov_get_openvino_version(char* out, size_t out_size) {
     return static_cast<int>(copy_len);
 }
 
-#ifndef _WIN32
 // GenAI exports its build info as an unmangled C-linkage symbol (the Python binding's
 // get_version() wraps it); the vendored headers do not declare it. The result is the same
 // two-pointer ov::Version as ov::get_openvino_version(). Verified against 2026.4.1 with
-// ctypes (buildNumber "2026.4.1.0-3408-ab01d1771e4"). Not declared on Windows, where the
-// export name is not known to us: the version is then reported as unknown.
-extern "C" ov::Version get_version();
+// ctypes (buildNumber "2026.4.1.0-3408-ab01d1771e4"). GenAI's generated version.hpp declares
+// it `OPENVINO_EXTERN_C OPENVINO_GENAI_EXPORTS const ov::Version OPENVINO_CDECL get_version()`,
+// so the Windows export name is the plain `get_version` too (x64 cdecl is undecorated; the
+// pip wheel's openvino_genai.dll lists it, checked on 2026.4.1). Without it the exact-capacity
+// model, which trusts only a verified GenAI version, fell back to the legacy estimate on Windows.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4190) // C linkage returning a C++ type: same declaration as GenAI's own header
+#endif
+extern "C" const ov::Version get_version();
+#if defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 /// The linked OpenVINO GenAI build-number string (e.g. "2026.4.1.0-3408-ab01d1771e4"), same
 /// contract as `ov_get_openvino_version`. Writes "" and returns 0 when the version is unknown
-/// (Windows, or a null build number); returns -1 on a null/zero argument.
+/// (a null build number, or not GenAI's symbol); returns -1 on a null/zero argument.
 int ov_get_genai_version(char* out, size_t out_size) {
     if (!out || out_size == 0) {
         set_error("ov_get_genai_version: null/zero argument");
         return -1;
     }
     out[0] = '\0';
-#ifndef _WIN32
     try {
         const ov::Version version = get_version();
         // `get_version` is a bare C symbol: make sure it is GenAI's (the exact capacity model
@@ -1478,9 +1560,6 @@ int ov_get_genai_version(char* out, size_t out_size) {
         out[0] = '\0';
         return 0;
     }
-#else
-    return 0;
-#endif
 }
 
 /// `sizeof(OvGenParams)` — lets Rust assert its `#[repr(C)]` mirror(s) stay
@@ -1567,7 +1646,16 @@ struct OvVlmState {
         // prefix cache are CB concepts; on the NPU they have nothing to apply to,
         // so the property is simply not passed.
         const bool vlm_on_npu = std::string(device).rfind("NPU", 0) == 0;
-        if ((cache_size_gb > 0.0 || num_kv_blocks > 0) && !vlm_on_npu) {
+        // NVIDIA: the OpenVINO NVIDIA plugin has no PagedAttention, and a scheduler_config
+        // makes GenAI build the continuous-batching VLM adapter with no fallback. Without it,
+        // and with ATTENTION_BACKEND=SDPA, GenAI builds its SDPA VLMPipelineImpl (KV cache in
+        // the model's state, one sequence at a time). The plugin also rejects
+        // KV_CACHE_PRECISION, so no KV property either (below).
+        const bool vlm_on_nvidia = spec_names_nvidia(device);
+        if (vlm_on_nvidia) {
+            props.emplace(kAttentionBackend, std::string(kSdpaBackend));
+        }
+        if ((cache_size_gb > 0.0 || num_kv_blocks > 0) && !vlm_on_npu && !vlm_on_nvidia) {
             ov::genai::SchedulerConfig sched;
             // round UP, never truncate — see the matching comment in
             // ov_cb_create above; same landmine, same fix.
@@ -1600,7 +1688,7 @@ struct OvVlmState {
         // honours on the VLM path is test G-02; Rust picks the form.
         {
             ov::element::Type kv_type;
-            if (!vlm_on_npu &&
+            if (!vlm_on_npu && !vlm_on_nvidia &&
                 kv_precision_type(kv_cache_precision, spec_names_cpu(device), kv_type)) {
                 if (kv_form == 1) {
                     ov::AnyMap language_model;
@@ -3226,8 +3314,12 @@ struct OvDecideState {
         vocab = static_cast<size_t>(shape[2].get_length());
 
         // Dynamic activation quantisation off, always: it moves probabilities 1.6–4x more
-        // than int8 weights do (measured). No other properties are exposed.
-        ov::AnyMap cfg{ov::hint::dynamic_quantization_group_size(0)};
+        // than int8 weights do (measured). No other properties are exposed. The OpenVINO
+        // NVIDIA plugin has no dynamic quantisation (and throws on the key it does not know).
+        ov::AnyMap cfg;
+        if (!spec_names_nvidia(device.c_str())) {
+            cfg.emplace(ov::hint::dynamic_quantization_group_size(0));
+        }
         if (!cache_dir.empty()) cfg.emplace(ov::cache_dir(cache_dir));
         compiled = core.compile_model(model, device, cfg);
         req      = compiled.create_infer_request();

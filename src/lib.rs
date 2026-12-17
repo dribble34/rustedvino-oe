@@ -13,6 +13,9 @@ pub mod cb_engine;
 pub mod cli;
 #[cfg(unix)]
 pub mod crash_handler;
+#[cfg(windows)]
+#[path = "crash_handler_windows.rs"]
+pub mod crash_handler;
 pub mod decision_engine;
 pub mod device_inventory;
 pub mod embed_engine;
@@ -31,6 +34,7 @@ pub mod metrics;
 pub mod model_completeness;
 pub mod model_manager;
 pub mod npu_engine;
+pub mod nvidia;
 pub mod os_memory;
 pub mod ov_cb;
 pub mod ov_decide;
@@ -54,7 +58,7 @@ pub mod stall_watch;
 pub mod startup;
 pub mod stop_trim;
 pub mod streaming;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod supervisor;
 pub mod systemone;
 pub mod thinking_budget;
@@ -62,6 +66,8 @@ pub mod tts_normalize;
 pub mod tts_split;
 pub mod vlm_engine;
 pub mod voice_pin;
+pub mod win_status;
+pub mod win_stop;
 
 use std::sync::{Arc, OnceLock};
 

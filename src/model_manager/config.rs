@@ -1382,9 +1382,12 @@ pub struct ModelPolicy {
     /// request. `None` (the default) leaves `OpenVINO`'s own default (1024
     /// tokens) untouched — pure passthrough. Raising it grows the compiled
     /// KV-cache allocation and load/compile time; there is no documented upper
-    /// ceiling to validate against, only `>= 1` when present. Ignored for every
-    /// non-NPU model. See the project's internal engineering log and `src/npu_engine.rs`'s module
-    /// doc comment for the full rationale.
+    /// ceiling to validate against, only `>= 1` when present. On an NVIDIA
+    /// model (the single-stream SDPA engine, `src/nvidia.rs`) nothing is
+    /// compiled in — its shapes are dynamic — but the value is that engine's
+    /// prompt gate: `None` there means the model's native context window, else
+    /// 32 768 tokens. Ignored for every other model. See the project's internal
+    /// engineering log and `src/npu_engine.rs`'s module doc comment for the full rationale.
     #[serde(default)]
     pub max_prompt_len: Option<u32>,
 

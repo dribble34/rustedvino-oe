@@ -18,15 +18,32 @@
 //   Linux: openvino-genai 2026.1 pip wheel uses _GLIBCXX_USE_CXX11_ABI=1 (the
 //   new __cxx11 ABI). We must compile the bridge with the same flag.
 //   Confirmed by: nm -D libopenvino_genai.so.2610 | grep __cxx11
-//   Windows: no GLIBCXX (that is a libstdc++ concept); clang-cl targets the
-//   MSVC ABI and uses the MSVC STL that cargo-xwin downloads. Exceptions
-//   across the DLL boundary require /EHsc.
+//   Windows: no GLIBCXX (that is a libstdc++ concept). Native builds use MSVC
+//   (cl.exe); cross builds use clang-cl with the MSVC STL that cargo-xwin
+//   downloads. Both target the MSVC ABI the OpenVINO DLLs were built with.
+//   Exceptions across the DLL boundary require /EHsc.
+//
+// CHECK-ONLY BUILDS
+//   RV_CHECK_ONLY=1 skips the C++ bridge entirely (no compile, no link
+//   directives), so `cargo check` / `cargo clippy` type-check the Rust code —
+//   for any target, e.g. `--target x86_64-pc-windows-msvc` from Linux — on a
+//   machine without OpenVINO. A binary built this way does not link.
 
 use std::env;
 use std::path::{Path, PathBuf};
 
+#[path = "build/win_runtime.rs"]
+mod win_runtime;
+
 fn main() {
     emit_git_hash();
+
+    println!("cargo:rerun-if-env-changed=RV_CHECK_ONLY");
+    if env::var_os("RV_CHECK_ONLY").is_some_and(|v| v != "0" && !v.is_empty()) {
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=build/win_runtime.rs");
+        return;
+    }
 
     // Target OS, not host OS — set by cargo for build scripts.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -83,20 +100,23 @@ fn emit_git_hash() {
 /// `OpenVINO` install surfaces as an opaque `undefined symbol` at link time,
 /// several steps removed from the actual cause.
 fn detect_ov_site_packages() -> String {
-    let probe = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import openvino_genai, os; \
-             print(os.path.dirname(os.path.dirname(openvino_genai.__file__)))",
-        ])
-        .output();
-
-    if let Ok(out) = probe
-        && out.status.success()
-    {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !path.is_empty() && std::path::Path::new(&path).is_dir() {
-            return path;
+    // Linux has `python3`. Windows has `python` (or the `py` launcher), and its
+    // `python3` may be the Microsoft Store stub that prints an advert and fails.
+    const SCRIPT: &str = "import openvino_genai, os; \
+                          print(os.path.dirname(os.path.dirname(openvino_genai.__file__)))";
+    let candidates: &[&[&str]] = &[&["python3"], &["python"], &["py", "-3"]];
+    for argv in candidates {
+        let probe = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .args(["-c", SCRIPT])
+            .output();
+        if let Ok(out) = probe
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() && std::path::Path::new(&path).is_dir() {
+                return path;
+            }
         }
     }
 
@@ -105,11 +125,13 @@ fn detect_ov_site_packages() -> String {
          \n\
          Install it:      pip install openvino openvino-genai openvino-tokenizers\n\
          Or point at one: set OV_GENAI_DIR, OV_DIR, OV_TOKENIZERS_DIR and OV_INCLUDE_DIR,\n\
-         \x20                or build via scripts/rv-cargo.sh with RV_OV_VENV set to the\n\
-         \x20                site-packages directory that contains openvino_genai/.\n\
+         \x20                or build via scripts/rv-cargo.sh (Windows: scripts\\rv-cargo.ps1)\n\
+         \x20                with RV_OV_VENV set to the site-packages directory that\n\
+         \x20                contains openvino_genai/.\n\
+         \x20                Windows: OV_WIN_DIR = an extracted OpenVINO GenAI archive works too.\n\
          \n\
-         (Detection runs `python3 -c \"import openvino_genai\"`; if your install is in a\n\
-         virtualenv, activate it first or use RV_OV_VENV.)"
+         (Detection runs `python3`, `python` or `py -3` with `import openvino_genai`; if your\n\
+         install is in a virtualenv, activate it first or use RV_OV_VENV.)"
     )
 }
 
@@ -278,61 +300,175 @@ fn link_unversioned(out_dir: &Path, lib_dir: &str, name: &str) {
     });
 }
 
-/// Windows (x86_64-pc-windows-msvc, cross-compiled via cargo-xwin + clang-cl):
-/// link against the import libraries (.lib) from Intel's `OpenVINO` **`GenAI`**
-/// Windows archive (the `GenAI` archive — the base runtime archive lacks
-/// `openvino_genai.dll`). Version MUST match the Linux pip wheel generation
-/// (2026.4.1 on this branch): the C++ API has no cross-version ABI guarantee.
-/// Build-host prerequisite: clang >= 19 (the MSVC STL headers static-assert it;
-/// `~/.local/bin/clang-cl` must resolve to clang-19, not 18).
+/// Windows (x86_64-pc-windows-msvc): native MSVC builds, or cross builds from
+/// Linux via cargo-xwin + clang-cl. Two `OpenVINO` layouts are accepted:
 ///
-/// `OV_WIN_DIR` points at the extracted archive root (the directory holding
-/// `runtime/`). At runtime the DLLs are NOT resolved via these paths — they
-/// ship in `runtime/` next to rustedvino.exe (exe-adjacent DLLs win the
-/// Windows search order; there is no rpath on Windows).
+/// * **pip wheels** (the default, same as Linux): `pip install openvino==2026.4.1
+///   openvino-genai==2026.4.1 openvino-tokenizers==2026.4.1.0`, found with the same
+///   `OV_GENAI_DIR` / `OV_DIR` / `OV_TOKENIZERS_DIR` / `OV_INCLUDE_DIR` overrides or
+///   Python detection as on Linux (`scripts\rv-cargo.ps1` sets all four). The wheels
+///   ship `openvino.lib` but no `openvino_genai.lib`; one is generated from the DLL's
+///   export table (see `build/win_runtime.rs`).
+/// * **the `OpenVINO` `GenAI` Windows archive**: set `OV_WIN_DIR` to the extracted
+///   directory (the one holding `runtime/`). It ships every import library.
+///
+/// Version MUST match the vendored headers (2026.4.1 on this branch): the C++ API
+/// has no cross-version ABI guarantee. A clang-cl cross build needs clang >= 19 (the
+/// MSVC STL headers static-assert it).
+///
+/// At runtime there is no rpath on Windows. The runtime DLLs are staged into one
+/// directory under `OUT_DIR` that cargo puts on `PATH` for `cargo run` / `cargo test`;
+/// a distributable folder gets them next to `rustedvino.exe`
+/// (`scripts\stage-windows.ps1`), where Windows looks first.
+#[allow(clippy::too_many_lines)] // one linear recipe: locate, compile, link, stage
 fn build_windows() {
-    // Required, not guessed. There is no conventional unpack location for the
-    // GenAI Windows archive — the previous default pointed into one developer's
-    // home directory, which is meaningless on anyone else's machine and fails
-    // later as an opaque missing-include error rather than here as a clear one.
-    let ov_win_dir = env::var("OV_WIN_DIR").unwrap_or_else(|_| {
-        panic!(
-            "OV_WIN_DIR is not set — cannot locate the OpenVINO GenAI Windows archive.\n\
-             \n\
-             Download openvino_genai_windows_<version>_x86_64.zip from\n\
-             \x20 https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/\n\
-             extract it, and set OV_WIN_DIR to the extracted directory (the one\n\
-             containing runtime/include and runtime/lib)."
-        )
-    });
+    let target = env::var("TARGET").unwrap_or_default();
+    assert!(
+        env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc"),
+        "target {target}: OpenVINO's Windows DLLs are built with MSVC, so only the \
+         *-pc-windows-msvc targets can link them (MinGW's C++ ABI differs). \
+         For a type-check only, set RV_CHECK_ONLY=1."
+    );
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_else(|_| ".".into()));
 
-    let ov_include = format!("{ov_win_dir}/runtime/include");
-    let ov_lib = format!("{ov_win_dir}/runtime/lib/intel64/Release");
+    let (ov_include, lib_dirs, runtime_dirs) = if let Ok(ov_win_dir) = env::var("OV_WIN_DIR") {
+        // ── archive layout ─────────────────────────────────────────────────
+        let root = PathBuf::from(&ov_win_dir);
+        let runtime = root.join("runtime");
+        assert!(
+            runtime.join("include").is_dir(),
+            "OV_WIN_DIR={ov_win_dir} has no runtime\\include — point it at the extracted \
+             openvino_genai_windows_<version>_x86_64 directory (the one holding runtime\\)."
+        );
+        (
+            runtime.join("include"),
+            vec![runtime.join("lib").join("intel64").join("Release")],
+            vec![
+                runtime.join("bin").join("intel64").join("Release"),
+                runtime.join("3rdparty").join("tbb").join("bin"),
+            ],
+        )
+    } else {
+        // ── pip-wheel layout ───────────────────────────────────────────────
+        let mut detected: Option<String> = None;
+        let mut site_packages =
+            || -> String { detected.get_or_insert_with(detect_ov_site_packages).clone() };
+        let ov_genai_lib = env::var("OV_GENAI_DIR").map_or_else(
+            |_| PathBuf::from(site_packages()).join("openvino_genai"),
+            PathBuf::from,
+        );
+        let ov_base_lib = env::var("OV_DIR").map_or_else(
+            |_| PathBuf::from(site_packages()).join("openvino").join("libs"),
+            PathBuf::from,
+        );
+        let ov_tokenizers_lib = env::var("OV_TOKENIZERS_DIR").map_or_else(
+            |_| {
+                PathBuf::from(site_packages())
+                    .join("openvino_tokenizers")
+                    .join("lib")
+            },
+            PathBuf::from,
+        );
+        let ov_include = env::var("OV_INCLUDE_DIR").map_or_else(
+            |_| {
+                PathBuf::from(site_packages())
+                    .join("openvino")
+                    .join("include")
+            },
+            PathBuf::from,
+        );
+        let genai_dll = ov_genai_lib.join("openvino_genai.dll");
+        assert!(
+            genai_dll.is_file(),
+            "no openvino_genai.dll in {} — not an openvino-genai wheel? Check RV_OV_VENV / OV_GENAI_DIR.",
+            ov_genai_lib.display()
+        );
+        assert!(
+            ov_base_lib.join("openvino.lib").is_file(),
+            "no openvino.lib in {} — not an openvino wheel? Check RV_OV_VENV / OV_DIR.",
+            ov_base_lib.display()
+        );
+        // The one import library the wheels do not ship.
+        let genai_lib = if ov_genai_lib.join("openvino_genai.lib").is_file() {
+            ov_genai_lib.clone()
+        } else {
+            let lib = win_runtime::make_import_lib(&genai_dll, &out_dir, &target);
+            lib.parent()
+                .map_or_else(|| out_dir.clone(), Path::to_path_buf)
+        };
+        println!("cargo:rerun-if-changed={}", genai_dll.display());
+        (
+            ov_include,
+            vec![genai_lib, ov_base_lib.clone()],
+            vec![ov_base_lib, ov_genai_lib, ov_tokenizers_lib],
+        )
+    };
 
     // ── compile the C++ bridge ─────────────────────────────────────────────
     let mut build = bridge_cc();
     build
-        // Full OpenVINO + GenAI header set from the archive. ov_bridge/include
-        // still takes precedence (added first in bridge_cc) — same shadowing
-        // order as the Linux build.
+        // Full OpenVINO header set. ov_bridge/include (the vendored GenAI headers)
+        // still takes precedence (added first in bridge_cc) — same shadowing order
+        // as the Linux build.
         .include(&ov_include)
         // MSVC exception model: C++ exceptions unwind across the DLL boundary
-        // (GenAI throws ov::Exception); without /EHsc clang-cl assumes
+        // (GenAI throws ov::Exception); without /EHsc the compiler assumes
         // extern-C functions never throw and the process aborts instead.
-        .flag_if_supported("/EHsc");
+        .flag_if_supported("/EHsc")
+        // The source is UTF-8 (box-drawing characters in comments). Without
+        // /utf-8, cl.exe reads it in the system code page and warns (C4819) or
+        // worse on a non-Western locale.
+        .flag_if_supported("/utf-8")
+        // One translation unit instantiates most of the GenAI API: past the
+        // default 2^16 COFF sections limit (C1128) without /bigobj.
+        .flag_if_supported("/bigobj")
+        // Report the real __cplusplus (MSVC says 199711L otherwise).
+        .flag_if_supported("/Zc:__cplusplus")
+        // The headers use std::min / std::max; never let a stray <windows.h>
+        // macro shadow them.
+        .define("NOMINMAX", None);
     build.compile("ov_bridge");
 
     // ── link the import libraries ──────────────────────────────────────────
     // `dylib=openvino_genai` resolves to openvino_genai.lib on MSVC targets —
     // an import lib that binds the symbol to openvino_genai.dll at load time.
-    println!("cargo:rustc-link-search=native={ov_lib}");
+    for dir in &lib_dirs {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
     println!("cargo:rustc-link-lib=dylib=openvino_genai");
     println!("cargo:rustc-link-lib=dylib=openvino");
-    // No rpath directives: Windows has no rpath. DLL discovery is exe-adjacent
-    // (the runtime/ bundle) per the project's internal engineering log
+
+    // ── stage the runtime DLLs for cargo run / cargo test ──────────────────
+    // Cargo adds link-search directories inside the target dir to PATH when it
+    // runs a binary or a test, so staging here makes `cargo run` work with no
+    // PATH setup. Skipped with RV_STAGE_DLLS=0 (a packager that stages itself).
+    println!("cargo:rerun-if-env-changed=RV_STAGE_DLLS");
+    if env::var("RV_STAGE_DLLS").as_deref() != Ok("0") {
+        let stage = out_dir.join("ov-runtime");
+        let n = win_runtime::stage_runtime(&runtime_dirs, &stage);
+        if n == 0 {
+            println!(
+                "cargo:warning=no OpenVINO runtime DLLs found to stage from {runtime_dirs:?}; \
+                 put them on PATH to run the server"
+            );
+        }
+        println!("cargo:rustc-link-search=native={}", stage.display());
+    }
+
+    // OpenVINO's own runtime directory: a plugins.xml written there after this build (the NVIDIA
+    // plugin, scripts/register-nvidia-plugin.py) or a wheel upgrade must be restaged. Cargo scans
+    // a directory's contents for changes; OpenVINO's libs directory holds no Python caches.
+    if let Some(ov_runtime) = runtime_dirs.first() {
+        println!("cargo:rerun-if-changed={}", ov_runtime.display());
+    }
 
     rerun_triggers();
+    println!("cargo:rerun-if-changed=build/win_runtime.rs");
     println!("cargo:rerun-if-env-changed=OV_WIN_DIR");
+    println!("cargo:rerun-if-env-changed=OV_GENAI_DIR");
+    println!("cargo:rerun-if-env-changed=OV_DIR");
+    println!("cargo:rerun-if-env-changed=OV_TOKENIZERS_DIR");
+    println!("cargo:rerun-if-env-changed=OV_INCLUDE_DIR");
 }
 
 /// Shared `cc::Build` base — everything platform-independent about the bridge.
