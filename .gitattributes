@@ -1,0 +1,3 @@
+# Text files keep LF on every checkout, Windows included: the chat templates, golden prompts and
+# source-scanning tests compare bytes, and a CRLF checkout would change what the server renders.
+* text=auto eol=lf

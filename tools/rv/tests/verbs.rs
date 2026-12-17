@@ -2662,6 +2662,10 @@ fn json_ids(v: &serde_json::Value) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "needs a case-sensitive file system: `Bravo` and `bravo` are one folder on NTFS"
+)]
 fn list_sorts_registered_by_kind_then_id_and_on_disk_alphabetically() {
     let s = serve(vec![("GET /v1/admin/models", 200, SHUFFLED)]);
     let dir = tempfile::tempdir().expect("tempdir");

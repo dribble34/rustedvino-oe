@@ -3290,16 +3290,19 @@ mod tests {
         let plan = |k, d, p, keyed| plan_cache_dir(Some(root), k, d, p, keyed);
 
         let cb = plan(TextGen, "GPU.1", "u4", true);
-        assert_eq!(cb.engine_dir, format!("{root}/kv-u4"));
+        assert_eq!(cb.engine_dir, tmp.path().join("kv-u4").to_str().unwrap());
         assert_eq!(cb.scope_subdir, Some("kv-u4"));
         assert_eq!(cb.attribution_root.as_deref(), Some(tmp.path()));
         assert!(tmp.path().join("kv-u4").is_dir(), "created up front");
 
         let vlm = plan(Vision, "GPU.1", "u4", true);
-        assert_eq!(vlm.engine_dir, format!("{root}/kv-u4"));
+        assert_eq!(vlm.engine_dir, tmp.path().join("kv-u4").to_str().unwrap());
         assert_eq!(vlm.scope_subdir, Some("kv-u4"));
         let vlm_plugin = plan(Vision, "GPU.1", "", true);
-        assert_eq!(vlm_plugin.engine_dir, format!("{root}/kv-auto"));
+        assert_eq!(
+            vlm_plugin.engine_dir,
+            tmp.path().join("kv-auto").to_str().unwrap()
+        );
 
         for (kind, dev) in [
             (TextGen, "NPU"),

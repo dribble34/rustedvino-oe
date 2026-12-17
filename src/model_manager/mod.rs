@@ -16846,7 +16846,10 @@ pub(crate) mod tests {
             scan(&root.join(sub), &mut hits, &mut refs);
         }
         assert_eq!(hits.len(), 1, "only the const holds the text: {hits:?}");
-        assert!(hits[0].ends_with("model_manager/mod.rs"), "{hits:?}");
+        assert!(
+            std::path::Path::new(&hits[0]).ends_with("model_manager/mod.rs"),
+            "{hits:?}"
+        );
         assert_eq!(refs, 1, "one refusal builds the phrase");
         assert!(!live_memory_refusal(
             "insufficient VRAM: … this load can never fit, nothing was evicted"

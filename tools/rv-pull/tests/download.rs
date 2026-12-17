@@ -1804,6 +1804,9 @@ fn connection_refused_retries_with_a_plain_line() {
         .port();
     let o = cmd(&e, &[])
         .env("HF_ENDPOINT", format!("http://127.0.0.1:{port}"))
+        // Windows answers a refused connect only after its SYN retries (about 2 s): with the
+        // tests' 1 s stall it would read as a stall.
+        .env("RV_PULL_STALL_SECS", "5")
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
@@ -1997,6 +2000,7 @@ fn revision_overrides_the_pin_with_a_note() {
 
 /// Splits a command line the way a POSIX shell would for what `ui::shell_quote` writes:
 /// words separated by spaces, `'…'` quoting (so `'\''` is a quote inside a word), `\x` escapes.
+/// On Windows, the way `PowerShell` would: `''` inside `'…'` is a quote, `\` is a plain character.
 fn shell_words(line: &str) -> Vec<String> {
     let (mut words, mut word, mut started) = (Vec::new(), String::new(), false);
     let mut chars = line.chars();
@@ -2010,14 +2014,18 @@ fn shell_words(line: &str) -> Vec<String> {
             }
             '\'' => {
                 started = true;
-                for q in chars.by_ref() {
-                    if q == '\'' {
+                while let Some(q) = chars.next() {
+                    if q != '\'' {
+                        word.push(q);
+                    } else if cfg!(windows) && chars.clone().next() == Some('\'') {
+                        chars.next();
+                        word.push('\'');
+                    } else {
                         break;
                     }
-                    word.push(q);
                 }
             }
-            '\\' => {
+            '\\' if !cfg!(windows) => {
                 started = true;
                 word.extend(chars.next());
             }
@@ -2035,8 +2043,12 @@ fn shell_words(line: &str) -> Vec<String> {
 
 #[test]
 fn the_test_shell_splitter_reads_shell_quote_output() {
+    #[cfg(not(windows))]
+    let line = r"rv-pull q --dest '/t/my models/r' --revision 'it'\''s' ''";
+    #[cfg(windows)]
+    let line = "rv-pull q --dest '/t/my models/r' --revision 'it''s' ''";
     assert_eq!(
-        shell_words(r"rv-pull q --dest '/t/my models/r' --revision 'it'\''s' ''"),
+        shell_words(line),
         [
             "rv-pull",
             "q",

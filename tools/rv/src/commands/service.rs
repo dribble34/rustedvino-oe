@@ -557,6 +557,13 @@ mod run {
             .stdout(log)
             .stderr(log_err);
         detach(&mut cmd);
+        // The Linux launcher `cd`s into the bundle before it starts the server; on Windows rv
+        // starts `rustedvino.exe` itself, so it does the same: the config's relative paths
+        // (`./models`, the templates) mean the bundle, wherever rv was run from.
+        #[cfg(windows)]
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
         if supervise {
             cmd.arg("--supervise");
         }

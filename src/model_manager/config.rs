@@ -3815,8 +3815,10 @@ mod tests {
             Config::load(&path).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             checked += 1;
         }
+        // The public tree ships the bundle's example only (the fleet boxes' configs are not in
+        // it); every one present is loaded above, and at least that one must be.
         assert!(
-            checked >= 7,
+            checked >= 1,
             "expected the shipped configs, found {checked}"
         );
     }

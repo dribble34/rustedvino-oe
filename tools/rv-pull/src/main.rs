@@ -402,8 +402,22 @@ mod tests {
     fn rerun_lines_are_copy_pasteable() {
         assert_eq!(shell_quote("qwen3-0.6b"), "qwen3-0.6b");
         assert_eq!(shell_quote("/m/a b"), "'/m/a b'");
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote(""), "''");
+        #[cfg(not(windows))]
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        // PowerShell: a doubled quote inside '…'; Windows paths stay bare; `,` and a leading `~`
+        // or `@` mean something there.
+        #[cfg(windows)]
+        {
+            assert_eq!(shell_quote("it's"), "'it''s'");
+            assert_eq!(
+                shell_quote(r"C:\Users\RUNNER~1\m\r"),
+                r"C:\Users\RUNNER~1\m\r"
+            );
+            assert_eq!(shell_quote("a,b"), "'a,b'");
+            assert_eq!(shell_quote("~x"), "'~x'");
+            assert_eq!(shell_quote("@x"), "'@x'");
+        }
     }
 
     #[test]

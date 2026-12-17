@@ -225,7 +225,13 @@ fn bundle_dir() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     // A release bundle has the launcher AND its `lib/`; a cargo `target/debug` dir has a binary
     // called `rustedvino` too, but no `lib/`.
-    (dir.join("rustedvino").is_file() && dir.join("lib").is_dir()).then_some(dir)
+    #[cfg(not(windows))]
+    let bundle = dir.join("rustedvino").is_file() && dir.join("lib").is_dir();
+    // The Windows bundle (scripts/stage-windows.ps1) is flat: `rustedvino.exe` beside the DLLs and
+    // the example config, which a cargo target dir never has. `rv start` runs the server there.
+    #[cfg(windows)]
+    let bundle = dir.join("rustedvino.exe").is_file() && dir.join("config.example.json").is_file();
+    bundle.then_some(dir)
 }
 
 /// A relative `models_dir` anchored to the bundle directory (see [`bundle_dir`]); absolute paths and
@@ -470,11 +476,27 @@ mod tests {
 
     #[test]
     fn a_relative_models_dir_is_anchored_to_the_bundle_only() {
-        let b = Path::new("/bundle");
-        assert_eq!(anchor_to_bundle("./models", Some(b)), "/bundle/models");
-        assert_eq!(anchor_to_bundle("./a/./b", Some(b)), "/bundle/a/b");
-        assert_eq!(anchor_to_bundle(".", Some(b)), "/bundle");
-        assert_eq!(anchor_to_bundle("/abs/models", Some(b)), "/abs/models");
+        let b = Path::new(if cfg!(windows) {
+            r"C:\bundle"
+        } else {
+            "/bundle"
+        });
+        let shown = |p: PathBuf| p.display().to_string();
+        assert_eq!(
+            anchor_to_bundle("./models", Some(b)),
+            shown(b.join("models"))
+        );
+        assert_eq!(
+            anchor_to_bundle("./a/./b", Some(b)),
+            shown(b.join("a").join("b"))
+        );
+        assert_eq!(anchor_to_bundle(".", Some(b)), shown(b.to_path_buf()));
+        let abs = if cfg!(windows) {
+            r"D:\abs\models"
+        } else {
+            "/abs/models"
+        };
+        assert_eq!(anchor_to_bundle(abs, Some(b)), abs);
         assert_eq!(anchor_to_bundle("./models", None), "./models");
         assert_eq!(anchor_to_bundle("", Some(b)), "");
     }

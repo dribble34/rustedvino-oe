@@ -35,7 +35,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
-use os::{StopSignal, abnormal_end, force_kill, request_stop, stop_signal};
+use os::{
+    StopSignal, abnormal_end, force_kill, forget_stop_pipe, keep_stop_pipe, request_stop,
+    stop_signal,
+};
 
 use crate::model_manager::{Config, SupervisorConfig};
 
@@ -123,13 +126,16 @@ async fn gpu_readiness(
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
         terminate_with_supervisor(&mut cmd);
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "GPU readiness probe could not start — starting the worker");
                 return Readiness::Continue;
             }
         };
+        // Windows: held open until the probe is done with; `wait_with_output` would close it at
+        // once, and its end is the probe's stop request. Elsewhere `None`.
+        let _stop_pipe = child.stdin.take();
         let started = Instant::now();
         let waited = tokio::select! {
             r = tokio::time::timeout(limit, child.wait_with_output()) => Some(r),
@@ -326,6 +332,8 @@ pub async fn run_supervised_with_probe(
             restore.handed.as_deref(),
         )
         .spawn()?;
+        let worker_pid = child.id();
+        keep_stop_pipe(&mut child);
         let deadline = (arm_gpu_deadline && cfg.gpu_first_load_deadline_secs > 0)
             .then(|| Duration::from_secs(cfg.gpu_first_load_deadline_secs));
         tracing::info!(
@@ -348,6 +356,7 @@ pub async fn run_supervised_with_probe(
             &mut no_teardown,
         )
         .await;
+        forget_stop_pipe(worker_pid);
         end_attempt_progress(&outcome, &progress, &mut restore, cfg, no_teardown);
         // Once per episode: a worker this deadline killed does not arm it again (no loop), but the
         // next worker is still probed first.
@@ -1521,6 +1530,13 @@ mod os {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     }
 
+    /// Windows keeps the worker's stop pipe aside; Unix stops it with a signal and has none.
+    #[allow(clippy::missing_const_for_fn)] // same signature as the Windows twin
+    pub(super) fn keep_stop_pipe(_child: &mut Child) {}
+
+    #[allow(clippy::missing_const_for_fn)] // same signature as the Windows twin
+    pub(super) fn forget_stop_pipe(_pid: Option<u32>) {}
+
     /// Asks the worker to stop gracefully: `SIGTERM`.
     pub(super) fn request_stop(child: &mut Child) {
         send_signal(child, libc::SIGTERM);
@@ -1600,10 +1616,40 @@ mod os {
         })
     }
 
+    /// The workers' stop pipes (their stdin), by PID, kept out of `Child`: `Child::wait` closes
+    /// the stdin it holds before it waits, and that end-of-file is the worker's stop request,
+    /// so a pipe left in `Child` would stop every worker the moment the supervisor waited on it.
+    static STOP_PIPES: std::sync::Mutex<Vec<(u32, tokio::process::ChildStdin)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn stop_pipes() -> std::sync::MutexGuard<'static, Vec<(u32, tokio::process::ChildStdin)>> {
+        STOP_PIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Moves a just-spawned worker's stop pipe out of `child`, open until [`request_stop`] or
+    /// [`forget_stop_pipe`].
+    pub(super) fn keep_stop_pipe(child: &mut Child) {
+        if let (Some(pid), Some(pipe)) = (child.id(), child.stdin.take()) {
+            let mut pipes = stop_pipes();
+            pipes.retain(|(p, _)| *p != pid);
+            pipes.push((pid, pipe));
+        }
+    }
+
+    /// Closes the pipe of a worker that has ended (a crash leaves it open otherwise).
+    pub(super) fn forget_stop_pipe(pid: Option<u32>) {
+        if let Some(pid) = pid {
+            stop_pipes().retain(|(p, _)| *p != pid);
+        }
+    }
+
     /// Asks the worker to stop gracefully: closes its stdin pipe (end-of-file is its stop
     /// request, see `startup::watch_stop_pipe`). Idempotent.
     pub(super) fn request_stop(child: &mut Child) {
         drop(child.stdin.take());
+        forget_stop_pipe(child.id());
     }
 
     /// Ends the worker now: `TerminateProcess`.

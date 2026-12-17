@@ -92,6 +92,8 @@ copy config.example.json config.json      # then edit: models_dir, device, model
   the install under your user profile (or a folder only you can read) rather than a shared one.
 * **Log**: `rv start` appends to `rustedvino.log` next to the config, as on Linux.
 * **`models_dir`**: plain Windows paths work (`"C:\\models"` in JSON, or `"C:/models"`).
+  A relative one (`"./models"`) means the bundle folder: `rv start` runs the server there,
+  as the Linux launcher does, wherever you ran `rv` from.
 
 ## 5. Stopping, crashes, supervision — how Windows differs
 

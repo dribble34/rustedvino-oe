@@ -782,6 +782,8 @@ mod tests {
         put("kv-u4/b.blob", 2);
         put("kv-i8/c.blob", 3);
         put("kv-i8/c.cl_cache", 4);
+        // A case-insensitive file system (Windows) folds this into kv-u4.
+        #[cfg(not(windows))]
         put("KV-U4/no.blob", 8);
         put("kv-u4.bak/no.blob", 8);
         put("kv-/no.blob", 8);

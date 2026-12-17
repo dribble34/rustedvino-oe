@@ -19,16 +19,24 @@ pub fn escape(s: &str) -> String {
         })
 }
 
-/// Quotes an argument for a copy-pasteable shell line.
+/// Quotes an argument for a copy-pasteable shell line: a POSIX shell's, or on Windows
+/// `PowerShell`'s (`\` and `~` are path characters there, `,` and a leading `@` are not plain,
+/// and a quote inside `'…'` is doubled).
 #[must_use]
 pub fn shell_quote(a: &str) -> String {
+    #[cfg(not(windows))]
+    let (plain, quoted): (&[u8], _) = (b"-_./=:@+,", a.replace('\'', r"'\''"));
+    #[cfg(windows)]
+    let (plain, quoted): (&[u8], _) = (b"-_./=:@+\\~", a.replace('\'', "''"));
+    let leading_ok = !cfg!(windows) || !a.starts_with(['@', '~']);
     if !a.is_empty()
+        && leading_ok
         && a.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@+,".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || plain.contains(&b))
     {
         a.to_owned()
     } else {
-        format!("'{}'", a.replace('\'', r"'\''"))
+        format!("'{quoted}'")
     }
 }
 
