@@ -77,6 +77,16 @@ mod worker {
     #[cfg(windows)]
     static IGNORE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// Windows: from here on the stop request ends this process with `STATUS_CONTROL_C_EXIT`, an
+    /// NTSTATUS failure exit (what SIGTERM's kill-by-signal is on Unix), not a clean exit 0.
+    #[cfg(windows)]
+    fn die_on_stop() {
+        DIE_ON_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    static DIE_ON_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     #[cfg(unix)]
     fn platform_init() {}
 
@@ -100,7 +110,12 @@ mod worker {
                 let mut stdin = std::io::stdin();
                 while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
                 if !IGNORE_STOP.load(std::sync::atomic::Ordering::SeqCst) {
-                    std::process::exit(0);
+                    let died = DIE_ON_STOP.load(std::sync::atomic::Ordering::SeqCst);
+                    std::process::exit(if died {
+                        0xC000_013A_u32.cast_signed()
+                    } else {
+                        0
+                    });
                 }
             });
         }
@@ -376,12 +391,11 @@ mod worker {
         match n {
             1 => std::process::exit(76),
             2 => {
-                // A worker stuck in a GPU load does not act on the stop request. On Unix the
-                // default SIGTERM disposition kills this fixture by a signal (no clean exit);
-                // on Windows the stop would end it with exit 0, a clean exit, so it ignores it
-                // and is force-killed, as the real stuck worker is.
+                // On Unix the stop request (SIGTERM) kills this fixture by a signal, an exit
+                // without teardown. On Windows it would end it with exit 0, a clean exit, so it
+                // dies the way a console-interrupted process does instead.
                 #[cfg(windows)]
-                ignore_stop();
+                die_on_stop();
                 if let Some(p) = std::env::var_os("RUSTEDVINO_PROGRESS_FILE") {
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(1));
