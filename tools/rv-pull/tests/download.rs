@@ -2,6 +2,8 @@
 //! failure class and its exit code, Ctrl-C, the rerun line.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
+// The interrupt and network-drop tests send Unix signals, so their helpers sit unused elsewhere.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 mod mock;
 
