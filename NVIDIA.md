@@ -172,7 +172,9 @@ Limits of this path:
   budget work. An effort level the template lacks moves to the next one up. A spent budget ends the
   thinking and the model then answers (on `OpenVINO` the reply ends with no answer).
 * Token and latency metrics are not counted for these requests.
-* `/tokenize`, `/detokenize`, realtime voice, embeddings and vision are not served.
+* Images work in `/v1/chat/completions` when the model's options name its vision file, e.g.
+  `"--mmproj", "C:/llm/models/mmproj-F16.gguf", "--no-mmproj-offload"` (the last keeps it off a full GPU).
+* `/tokenize`, `/detokenize`, realtime voice and embeddings are not served.
 * An `on_demand` model answers the request that triggered the load with 503; send it again.
 * If `llama-server` exits, requests get 502 until the model is unloaded and loaded again.
 
