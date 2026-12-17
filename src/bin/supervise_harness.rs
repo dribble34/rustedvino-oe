@@ -70,18 +70,16 @@ async fn main() {
         gpu_probe_deadline_secs: env_u64("HARNESS_GPU_PROBE_DEADLINE_SECS", 0),
     };
 
-    // `rustedvino::supervisor` is `#[cfg(unix)]` (supervisor mode is
-    // Linux-only) — gating the call here, rather than skipping this whole
-    // bin on Windows, keeps `cargo build`'s exit code green there even
-    // though this fixture has nothing to do on that platform.
-    #[cfg(unix)]
+    // The supervisor runs on Unix and Windows; gating the call (rather than the whole bin) keeps
+    // `cargo build` green on any other platform, where this fixture has nothing to do.
+    #[cfg(any(unix, windows))]
     let result =
         rustedvino::supervisor::run_supervised(&worker_exe, &worker_args, health_addr, &cfg).await;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let result: anyhow::Result<()> = {
         let _ = (worker_exe, worker_args, health_addr, cfg);
         Err(anyhow::anyhow!(
-            "supervise_harness is Unix-only (supervisor mode is Linux-only)"
+            "supervise_harness needs the supervisor (Unix or Windows)"
         ))
     };
 

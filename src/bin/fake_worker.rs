@@ -376,6 +376,12 @@ mod worker {
         match n {
             1 => std::process::exit(76),
             2 => {
+                // A worker stuck in a GPU load does not act on the stop request. On Unix the
+                // default SIGTERM disposition kills this fixture by a signal (no clean exit);
+                // on Windows the stop would end it with exit 0, a clean exit, so it ignores it
+                // and is force-killed, as the real stuck worker is.
+                #[cfg(windows)]
+                ignore_stop();
                 if let Some(p) = std::env::var_os("RUSTEDVINO_PROGRESS_FILE") {
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(1));
