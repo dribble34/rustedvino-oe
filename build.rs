@@ -250,7 +250,7 @@ fn build_linux() {
     if std::path::Path::new(&tok_so).exists() && !std::path::Path::new(&link).exists() {
         // Relative target keeps the symlink valid if the venv moves.
         let rel = "../openvino_tokenizers/lib/libopenvino_tokenizers.so";
-        if let Err(e) = std::os::unix::fs::symlink(rel, &link) {
+        if let Err(e) = symlink(Path::new(rel), Path::new(&link)) {
             println!(
                 "cargo:warning=tokenizer symlink {link} → {rel}: {e} \
                       (set OPENVINO_TOKENIZERS_PATH_GENAI manually if needed)"
@@ -263,6 +263,22 @@ fn build_linux() {
     println!("cargo:rerun-if-env-changed=OV_DIR");
     println!("cargo:rerun-if-env-changed=OV_TOKENIZERS_DIR");
     println!("cargo:rerun-if-env-changed=OV_INCLUDE_DIR");
+}
+
+/// A symlink `link` -> `target`. This script is compiled for the *build* host, which is Windows
+/// in a native Windows build: there the Linux link path is never taken, but it must compile.
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::other(
+            "linking for Linux needs a Unix build host (it symlinks the wheels' sonames)",
+        ))
+    }
 }
 
 /// Create an unversioned dev symlink `lib<name>.so` in `out_dir`, pointing at the
@@ -291,7 +307,7 @@ fn link_unversioned(out_dir: &Path, lib_dir: &str, name: &str) {
     let link = out_dir.join(format!("lib{name}.so"));
     // Idempotent: a stale link from a previous build/env must be replaced.
     let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| {
+    symlink(&target, &link).unwrap_or_else(|e| {
         panic!(
             "cannot create {} -> {}: {e}",
             link.display(),
