@@ -37,8 +37,12 @@ jobs:
           python -m pip install openvino==2026.4.1 openvino-genai==2026.4.1 openvino-tokenizers==2026.4.1.0
           python -c "import openvino as ov; print(ov.get_version()); print(ov.Core().available_devices)"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: newer clippy releases add lints (map_unwrap_or on unwrap_or_default,
+      # assert_is_empty in 1.100) that fire across code predating them. Bump together
+      # with a lint sweep of the whole workspace.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.97.0"
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -47,7 +51,7 @@ jobs:
         shell: pwsh
         run: scripts\rv-cargo.ps1 build --workspace --all-targets
 
-      # duration_suboptimal_units is new in clippy 1.97 and fires on code that predates it.
+      # duration_suboptimal_units (clippy 1.97) fires on code that predates it.
       - name: Clippy
         shell: pwsh
         run: scripts\rv-cargo.ps1 clippy --workspace --all-targets '--' -D warnings -A clippy::duration_suboptimal_units
