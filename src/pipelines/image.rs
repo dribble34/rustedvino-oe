@@ -550,11 +550,14 @@ pub(crate) fn resolve_model_hash(
     manifest_root: Option<&std::path::Path>,
 ) -> Option<String> {
     let backbone = find_backbone(model_dir)?;
+    // Joined with `/` on every OS, so the manifest reads the same on Windows.
     let relpath = backbone
         .strip_prefix(model_dir)
         .ok()?
-        .to_string_lossy()
-        .into_owned();
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
     let meta = std::fs::metadata(&backbone).ok()?;
     let size_bytes = meta.len();
     let mtime_unix = meta
@@ -1013,10 +1016,7 @@ mod tests {
             .model_hash
             .expect("model_hash entry present");
         assert_eq!(
-            manifest.backbone_relpath,
-            std::path::Path::new("transformer")
-                .join("openvino_model.bin")
-                .to_string_lossy(),
+            manifest.backbone_relpath, "transformer/openvino_model.bin",
             "manifest must record the new relpath, not the stale unet one"
         );
     }

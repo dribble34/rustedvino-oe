@@ -1068,6 +1068,18 @@ readelf -d ./target/release/rustedvino | grep RPATH
 
 ---
 
+## Windows and NVIDIA GPUs
+
+- **Windows** (10/11, x64, MSVC): the server, `--supervise`, `rv` (`start` / `stop` / `restart`
+  included) and `rv pull` build and run natively. Build with `scripts\rv-cargo.ps1`, package a
+  self-contained folder with `scripts\stage-windows.ps1`. Stop requests use Ctrl-C or a named
+  event that `rv stop` sets (there is no `SIGTERM`). See **[WINDOWS.md](WINDOWS.md)**.
+- **NVIDIA GPUs** (Linux and Windows) run through the OpenVINO NVIDIA plugin
+  (`openvino_contrib`), built against OpenVINO 2026.4.1 and registered with
+  `scripts/register-nvidia-plugin.py`; then `"device": "NVIDIA"`. Text models there run one
+  stream per model (no PagedAttention in that plugin: no continuous batching, prefix caching or
+  speculative decoding); memory comes from NVML. See **[NVIDIA.md](NVIDIA.md)**.
+
 ## Hardware & NPU notes
 
 RustedVINO runs across four Intel GPUs (Arc B50/B60/B70 dGPUs, Lunar Lake iGPU+NPU — B50/B60/B70

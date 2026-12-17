@@ -142,9 +142,13 @@ pub fn parse_meminfo_available_kb(contents: &str) -> Option<u64> {
 }
 
 /// This process's anonymous resident memory (`RssAnon` of `/proc/self/status`), bytes. `None`
-/// off Linux or when the file is unreadable. What the CPU plugin really holds: it copies a
+/// on other OSes or when the file is unreadable. What the CPU plugin really holds: it copies a
 /// model's weights from the mapped files into anonymous memory at the first request, and only
 /// anonymous pages leave `MemAvailable` (mapped file pages count as available).
+///
+/// Windows: the private working set (`PrivateWorkingSetSize`, Windows 10 2004+ / 11), else the
+/// committed private bytes (`PrivateUsage`) — the same "memory only this process holds, not a
+/// mapped file page" figure; see [`win_proc`].
 #[must_use]
 pub fn process_rss_anon_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -152,7 +156,11 @@ pub fn process_rss_anon_bytes() -> Option<u64> {
         let contents = std::fs::read_to_string("/proc/self/status").ok()?;
         parse_status_rss_anon_kb(&contents).map(|kb| kb.saturating_mul(1024))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        win_proc::counters().map(|c| c.private_bytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -166,8 +174,9 @@ pub fn parse_status_rss_anon_kb(contents: &str) -> Option<u64> {
 }
 
 /// This process's `(VmRSS, RssAnon)` in bytes from one read of `/proc/self/status` (the
-/// `/metrics` gauges read both per scrape). Each `None` when its line is missing; both `None` off
-/// Linux or when the file is unreadable.
+/// `/metrics` gauges read both per scrape). Each `None` when its line is missing; both `None` on
+/// other OSes or when the file is unreadable. Windows: `(WorkingSetSize, private bytes)` from one
+/// `GetProcessMemoryInfo` (see [`process_rss_anon_bytes`]).
 #[must_use]
 pub fn process_memory_bytes() -> (Option<u64>, Option<u64>) {
     #[cfg(target_os = "linux")]
@@ -181,7 +190,13 @@ pub fn process_memory_bytes() -> (Option<u64>, Option<u64>) {
             parse_status_rss_anon_kb(&contents).map(kb_to_bytes),
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        win_proc::counters().map_or((None, None), |c| {
+            (Some(c.working_set_bytes), Some(c.private_bytes))
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         (None, None)
     }
@@ -195,9 +210,10 @@ pub fn parse_status_vm_rss_kb(contents: &str) -> Option<u64> {
 }
 
 /// Host memory in bytes from one read of `/proc/meminfo`: `(MemTotal, MemAvailable)`, each `None`
-/// when its line is missing or unparsable, both `None` off Linux or when the file is unreadable.
-/// The `/metrics` gauges' source (exact bytes, unlike the GiB readers above, which feed the
-/// accounting and the admission floor).
+/// when its line is missing or unparsable, both `None` on other OSes or when the file is
+/// unreadable. The `/metrics` gauges' source (exact bytes, unlike the GiB readers above, which
+/// feed the accounting and the admission floor). Windows: `(ullTotalPhys, ullAvailPhys)` of
+/// `GlobalMemoryStatusEx`.
 #[must_use]
 pub fn host_memory_bytes() -> (Option<u64>, Option<u64>) {
     #[cfg(target_os = "linux")]
@@ -211,7 +227,11 @@ pub fn host_memory_bytes() -> (Option<u64>, Option<u64>) {
             parse_meminfo_available_kb(&contents).map(kb_to_bytes),
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        win_mem::query().map_or((None, None), |(total, avail)| (Some(total), Some(avail)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         (None, None)
     }
@@ -433,9 +453,8 @@ fn parse_meminfo_field_kb(contents: &str, key: &str) -> Option<u64> {
 }
 
 /// Bytes → GiB. The conversion the Windows readers apply to
-/// `GlobalMemoryStatusEx` figures; split out so the arithmetic is unit-testable
-/// on any platform without a live memory query.
-#[cfg(any(target_os = "windows", test))]
+/// `GlobalMemoryStatusEx` figures (and the device inventory to NVML's); split out so the
+/// arithmetic is unit-testable on any platform without a live memory query.
 #[must_use]
 pub fn bytes_to_gb(bytes: u64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
@@ -464,9 +483,74 @@ mod win_mem {
     }
 }
 
+/// Windows: this process's memory counters from `K32GetProcessMemoryInfo` (kernel32, no psapi
+/// link). Asks for `PROCESS_MEMORY_COUNTERS_EX2`; a Windows older than 10 2004 fills only the
+/// `_EX` part, leaving the private working set zero (never a real value for a live process), and
+/// the committed private bytes stand in.
+#[cfg(target_os = "windows")]
+pub(crate) mod win_proc {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// One reading, bytes.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Counters {
+        /// `WorkingSetSize`: resident pages, shared and mapped-file ones included (`VmRSS`).
+        pub working_set_bytes: u64,
+        /// Private resident bytes (`RssAnon`): `PrivateWorkingSetSize`, else `PrivateUsage`.
+        pub private_bytes: u64,
+    }
+
+    pub(crate) fn counters() -> Option<Counters> {
+        // SAFETY: all-zero is a valid PROCESS_MEMORY_COUNTERS_EX2 (integers only).
+        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
+        let size = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>()).ok()?;
+        c.cb = size;
+        // SAFETY: `c` is a writable buffer of `size` bytes whose layout starts with
+        // PROCESS_MEMORY_COUNTERS (the documented way to ask for the extended forms); the
+        // pseudo-handle needs no closing.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let private = if c.PrivateWorkingSetSize > 0 {
+            c.PrivateWorkingSetSize
+        } else {
+            c.PrivateUsage
+        };
+        Some(Counters {
+            working_set_bytes: c.WorkingSetSize as u64,
+            private_bytes: private as u64,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
+
+    /// The Windows counters read this process: nonzero, and the private part never above what
+    /// can be committed in total.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_process_counters_read_this_process() {
+        let c = super::win_proc::counters().expect("GetProcessMemoryInfo on self");
+        assert!(c.working_set_bytes > 0);
+        assert!(c.private_bytes > 0);
+        let (rss, anon) = super::process_memory_bytes();
+        assert!(rss.is_some() && anon.is_some());
+        let (total, avail) = super::host_memory_bytes();
+        let (total, avail) = (total.expect("total"), avail.expect("avail"));
+        assert!(total >= avail && avail > 0);
+    }
 
     use super::*;
 

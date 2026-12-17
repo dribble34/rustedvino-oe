@@ -15,7 +15,8 @@
 // is process-wide; a per-model figure is estimated from deltas around that
 // model's own work (see `ModelManager`'s GPU memory estimate).
 //
-// Other OSes return `None` — the gauges simply don't appear there.
+// Other OSes return `None` — the gauges simply don't appear there. An NVIDIA
+// card is read through NVML instead (`process_vram_bytes`).
 // ============================================================
 
 use std::collections::BTreeMap;
@@ -88,6 +89,7 @@ fn parse_fdinfo(contents: &str) -> Option<FdinfoEntry> {
 
 /// Sum parsed entries into [`DrmMemory`], counting each
 /// `(driver, pdev, client-id)` once however many fds refer to it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `read_process` (Linux) and tests
 fn aggregate(entries: impl IntoIterator<Item = FdinfoEntry>) -> DrmMemory {
     let mut seen = std::collections::HashSet::new();
     let mut out = DrmMemory::new();
@@ -134,8 +136,15 @@ pub fn process_total_bytes() -> Option<u64> {
 /// Dedicated device memory this process holds on one PCI device (`pdev`), summed over its VRAM
 /// regions only: what a model load on that card really took, not system-memory regions or
 /// another device's. `None` where [`read_process`] is.
+///
+/// An NVIDIA card's driver keeps no DRM fdinfo; NVML reports this process's memory on it
+/// instead (`None` on Windows, whose WDDM driver model accounts no per-process memory, and
+/// 0 in a container whose PID namespace NVML does not see into: no load is then learned from).
 #[must_use]
 pub fn process_vram_bytes(pdev: &str) -> Option<u64> {
+    if crate::nvidia::nvml::is_nvidia_pdev(pdev) {
+        return crate::nvidia::nvml::process_used_bytes(pdev, std::process::id());
+    }
     read_process().map(|m| {
         m.iter()
             .filter(|((_, p, region), _)| p == pdev && is_device_region(region))

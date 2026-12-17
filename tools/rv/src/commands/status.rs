@@ -67,7 +67,7 @@ fn process_line(ctx: &Ctx, p: &ProcState, health_ok: bool) -> String {
                 st.dim("(the server did not report it — needs an admin key or a newer server — and no OS probe found it)")
             );
         }
-        let why = if cfg!(target_os = "linux") {
+        let why = if cfg!(any(target_os = "linux", windows)) {
             format!(
                 "(nothing holds :{port}, no live PID at {}, no rustedvino process found)",
                 ctx.pid_file.display()

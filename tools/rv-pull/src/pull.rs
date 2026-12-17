@@ -122,7 +122,7 @@ pub fn free_space(path: &Path) -> Option<u64> {
     while !p.exists() {
         p = p.parent()?.to_path_buf();
     }
-    let p = p.canonicalize().ok()?;
+    let p = without_verbatim_prefix(p.canonicalize().ok()?);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
@@ -130,6 +130,24 @@ pub fn free_space(path: &Path) -> Option<u64> {
         .filter(|d| p.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
         .map(sysinfo::Disk::available_space)
+}
+
+/// On Windows `canonicalize` answers `\\?\C:\…` (or `\\?\UNC\server\share\…`), which never
+/// `starts_with` a disk's mount point `C:\`; this gives the plain form back. Elsewhere, unchanged.
+fn without_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    p
 }
 
 /// What the destination holds before this run.

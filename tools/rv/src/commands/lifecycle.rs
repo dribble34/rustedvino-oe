@@ -1108,6 +1108,8 @@ mod tests {
         ] {
             let d = tempfile::tempdir().expect("tempdir");
             let f = std::fs::File::create(d.path().join("w.bin")).expect("create");
+            #[cfg(windows)]
+            crate::win::make_sparse(&f).expect("sparse");
             f.set_len(bytes).expect("set_len");
             let (_, est) = estimate_vram_gb(d.path()).estimate.expect("estimate");
             #[allow(clippy::cast_precision_loss)]

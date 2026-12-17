@@ -32,33 +32,97 @@
 // - "healthy": binds FAKE_WORKER_HEALTH_ADDR and answers every connection
 //   with `200 OK`, then idles until signalled (default SIGTERM disposition
 //   — the process just exits, simulating a graceful stop).
+//
+// Windows: the supervisor's stop request is the end of the worker's stdin
+// pipe (`RUSTEDVINO_STOP_PIPE`, see `startup::watch_stop_pipe`), not SIGTERM;
+// `platform_init` gives this fixture SIGTERM's default disposition for it
+// (exit at once), and `ignore_stop` is the `SIG_IGN` of "hang". "crash" is an
+// access violation (`0xC0000005`), Windows' form of the hardware SIGSEGV.
 // ============================================================
 
 fn main() {
-    #[cfg(unix)]
-    unix::run();
-    #[cfg(not(unix))]
+    #[cfg(any(unix, windows))]
+    worker::run();
+    #[cfg(not(any(unix, windows)))]
     {
-        eprintln!(
-            "fake_worker: this test fixture is Unix-only (supervisor mode is Linux-only) \
-             — nothing to run on this platform"
-        );
+        eprintln!("fake_worker: no supervisor on this platform — nothing to run");
         std::process::exit(2);
     }
 }
 
-// The real fixture logic is Unix-only (it exists purely to test
-// src/supervisor.rs, which is itself `#[cfg(unix)]`) and uses `libc`, a
-// Unix-only target dependency — gating the whole module keeps the Windows
-// cross-build's overall `cargo build` exit code green even though this bin
-// has nothing to do there.
-#[cfg(unix)]
-mod unix {
+// The fixture exists purely to test src/supervisor.rs, which runs on Unix and Windows.
+#[cfg(any(unix, windows))]
+mod worker {
     use std::hint::black_box;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    /// From here on the supervisor's graceful stop request is ignored, so a test reaches its
+    /// force-kill escalation: `SIGTERM` → `SIG_IGN` on Unix.
+    #[cfg(unix)]
+    fn ignore_stop() {
+        // Safety: installing SIG_IGN for SIGTERM on our own process; no handler state is shared.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+    }
+
+    /// Windows: the stop request is the end of stdin, which [`platform_init`]'s watcher acts on
+    /// unless this was called.
+    #[cfg(windows)]
+    fn ignore_stop() {
+        IGNORE_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    static IGNORE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Windows: from here on the stop request ends this process with `STATUS_CONTROL_C_EXIT`, an
+    /// NTSTATUS failure exit (what SIGTERM's kill-by-signal is on Unix), not a clean exit 0.
+    #[cfg(windows)]
+    fn die_on_stop() {
+        DIE_ON_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    static DIE_ON_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(unix)]
+    fn platform_init() {}
+
+    /// Windows: SIGTERM's default disposition for the supervisor's stop request (the end of the
+    /// stdin pipe, `RUSTEDVINO_STOP_PIPE`): exit at once, unless [`ignore_stop`] was called. And
+    /// no Windows Error Reporting box for the deliberate `crash`, which would hold the process
+    /// (and the test) until a timeout instead of letting it die.
+    #[cfg(windows)]
+    fn platform_init() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        // SAFETY: changes only this process's error mode.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        }
+        let piped = std::env::var("RUSTEDVINO_STOP_PIPE").is_ok_and(|v| !v.is_empty() && v != "0");
+        if piped {
+            std::thread::spawn(|| {
+                let mut sink = [0_u8; 64];
+                let mut stdin = std::io::stdin();
+                while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
+                if !IGNORE_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+                    let died = DIE_ON_STOP.load(std::sync::atomic::Ordering::SeqCst);
+                    std::process::exit(if died {
+                        0xC000_013A_u32.cast_signed()
+                    } else {
+                        0
+                    });
+                }
+            });
+        }
+    }
+
     pub(super) fn run() {
+        platform_init();
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(String::as_str) {
             Some("crash") => crash(),
@@ -97,13 +161,10 @@ mod unix {
     }
 
     fn hang() {
-        // Safety: installing SIG_IGN for SIGTERM on our own process, so the test
-        // can exercise the supervisor's SIGKILL escalation path — otherwise the
-        // default SIGTERM disposition would exit immediately and the escalation
-        // would never be reached.
-        unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        }
+        // So the test can exercise the supervisor's force-kill escalation path —
+        // otherwise the default stop disposition would exit immediately and the
+        // escalation would never be reached.
+        ignore_stop();
         loop {
             std::thread::sleep(std::time::Duration::from_hours(1));
         }
@@ -159,11 +220,8 @@ mod unix {
     /// D-04 S8: like `hang` (ignores SIGTERM, never healthy), but declares a stop budget of
     /// `<secs>` in the supervisor's progress file, as a worker inside its stop wait does.
     fn hang_declaring(secs: Option<&String>) {
-        // Safety: installing SIG_IGN for SIGTERM on our own process, as `hang` does; no other
-        // thread exists yet and no handler state is shared.
-        unsafe {
-            libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        }
+        // As `hang` does.
+        ignore_stop();
         progress_line(&format!(
             "stop_budget {}\n",
             secs.map_or("1", String::as_str)
@@ -333,6 +391,11 @@ mod unix {
         match n {
             1 => std::process::exit(76),
             2 => {
+                // On Unix the stop request (SIGTERM) kills this fixture by a signal, an exit
+                // without teardown. On Windows it would end it with exit 0, a clean exit, so it
+                // dies the way a console-interrupted process does instead.
+                #[cfg(windows)]
+                die_on_stop();
                 if let Some(p) = std::env::var_os("RUSTEDVINO_PROGRESS_FILE") {
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -368,4 +431,4 @@ mod unix {
             let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
     }
-} // mod unix
+} // mod worker

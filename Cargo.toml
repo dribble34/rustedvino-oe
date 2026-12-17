@@ -138,7 +138,10 @@ arc-swap = "1"
 # a global recorder and renders the text exposition format. Names mirror vLLM
 # for ecosystem compatibility. Served same-port on :11437 (no second socket).
 metrics = "0.24"
-metrics-exporter-prometheus = "0.16"
+# No default features: the server only builds/installs the recorder and renders it on its own
+# port. The defaults (HTTP listener + push gateway) pulled hyper-rustls -> rustls -> aws-lc-sys,
+# a C/assembly build that wants NASM/CMake on native Windows, for code that never runs.
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
 
 # VLM image decoding (Phase 5.1):
 #   image: decode JPEG/PNG/WebP bytes → raw RGB pixels (NHWC uint8)
@@ -166,7 +169,18 @@ rubato = "0.16"
 # operator installs, never linked (src/pipelines/piper.rs, src/pipelines/kokoro.rs). The
 # `kokoro-tts` crate was removed in 0.9.2: it bundled espeak-ng-derived code (its dictionary and
 # phonemizer). Version pinned exactly (an `ort` release candidate).
-ort = "=2.0.0-rc.12"
+# The defaults minus `copy-dylibs`: on Windows that step copies the prebuilt runtime's
+# DirectML.dll into the target directory, and panics under cargo's newer build-dir layout
+# (`build/<crate>/<hash>/out`, Rust 1.100). Nothing here uses DirectML (TTS runs on ORT's CPU
+# provider), so build.rs delay-loads DirectML.dll instead: it is never needed at run time.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-native",
+    "api-24",
+] }
 
 # NFD decomposition for Piper voices: Piper feeds each Unicode codepoint of the
 # NFD-normalized espeak-ng IPA as one phoneme (src/pipelines/piper.rs).
@@ -179,6 +193,25 @@ unicode-normalization = "0.1"
 # dependency-free /proc/meminfo reader, so this adds nothing to Linux builds.
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+# Windows-only raw Win32 bindings (already in the lock file through tokio/mio): `TerminateProcess`
+# for the exit that skips the C++ static destructors (D-01 / D-04 S7), the crash handler's SEH
+# filter and stack walk, this process's memory counters, the named stop event `rv stop` sets,
+# the NVML and PDH device-memory readers.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+] }
+# The C runtime's `signal(SIGABRT, ..)`: the crash handler reports `abort()` (std::terminate).
+libc = "0.2"
 
 # Unix-only: raw sigaction/backtrace FFI for crash_handler (native SIGSEGV/
 # SIGABRT logging — OpenVINO's C++ runtime can segfault on a model's engine

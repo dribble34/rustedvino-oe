@@ -459,9 +459,11 @@ impl OvEngineFactory {
         };
         // NPU engines take no KV precision: nothing to read.
         let sd = self.has_draft_model(model_path);
-        let profile = (!sd && !device.to_ascii_uppercase().starts_with("NPU"))
-            .then(|| super::kv_profile::KvProfile::read(model_path, device))
-            .flatten();
+        let profile = (!sd
+            && !device.to_ascii_uppercase().starts_with("NPU")
+            && !crate::nvidia::is_nvidia_device(device))
+        .then(|| super::kv_profile::KvProfile::read(model_path, device))
+        .flatten();
         let res = if sd {
             super::kv_precision::legacy_resolution(path, &self.kv_cache_precision)
         } else {
@@ -878,7 +880,12 @@ impl EngineFactory for OvEngineFactory {
             ModelKind::Vision => super::kv_precision::EnginePath::Vlm,
             _ => return None,
         };
-        if device.to_ascii_uppercase().starts_with("NPU") || self.has_draft_model(model_path) {
+        // No pool to size: the NPU's static pipeline, an NVIDIA device's SDPA pipelines (no
+        // PagedAttention there), a draft-attached engine.
+        if device.to_ascii_uppercase().starts_with("NPU")
+            || crate::nvidia::is_nvidia_device(device)
+            || self.has_draft_model(model_path)
+        {
             return None;
         }
         let profile = super::kv_profile::KvProfile::read(model_path, device)?;
@@ -1142,10 +1149,30 @@ impl EngineFactory for OvEngineFactory {
                 Ok((EngineHandleKind::Vision(handle), thread))
             }
             ModelKind::TextGen => {
-                if device.starts_with("NPU") {
+                if crate::nvidia::uses_stateful_llm(device) {
                     // NPU LLM: static LLMPipeline, single-stream. CB cannot target
                     // the NPU (proven empirically on a Lunar Lake NPU box). Requires
                     // a channel-wise int4 IR; group-wise fails NPU compile.
+                    // NVIDIA: the OpenVINO NVIDIA plugin has no PagedAttention, so CB
+                    // cannot target it either; the bridge builds GenAI's SDPA stateful
+                    // pipeline there (dynamic shapes: no compiled prompt ceiling).
+                    let on_npu = device.starts_with("NPU");
+                    if !on_npu
+                        && self
+                            .draft_hints
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains_key(model_id)
+                    {
+                        // Registration refuses a draft on these devices; a hint can only
+                        // get here through a device override at load time.
+                        tracing::warn!(
+                            model_id,
+                            device,
+                            "speculative decoding is not available on this device (no \
+                             continuous batching): loading without the draft model"
+                        );
+                    }
                     let max_prompt_len = self
                         .max_prompt_len_hints
                         .read()
@@ -1164,12 +1191,38 @@ impl EngineFactory for OvEngineFactory {
                     // (the project's internal engineering log). Unlike the NPU
                     // *Whisper* pipeline (see the Stt arm), the LLM pipeline
                     // caches cleanly.
+                    // The NPU compiles its fixed shape from these; on NVIDIA they are not
+                    // compile options (the bridge never passes them there) and
+                    // `max_prompt_len` only sets the prompt gate (`NpuShape::dynamic`).
+                    let (compile_prompt_len, compile_response_len, shape) = if on_npu {
+                        (
+                            max_prompt_len,
+                            min_response_len,
+                            crate::npu_engine::NpuShape::resolve(max_prompt_len, min_response_len),
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            crate::npu_engine::NpuShape::dynamic(
+                                max_prompt_len,
+                                super::template::read_native_context_limit(model_path),
+                            ),
+                        )
+                    };
+                    // NVIDIA: the planned directory (the root, created and proven writable,
+                    // or no cache at all). The NPU keeps its historical root path.
+                    let stateful_cache_dir = if on_npu {
+                        self.ov_cache_dir.as_deref()
+                    } else {
+                        Some(kv_cache_dir.as_str()).filter(|d| !d.is_empty())
+                    };
                     let mut pipeline = crate::ov_pipeline::OvPipeline::new(
                         path_str,
                         device,
-                        max_prompt_len,
-                        min_response_len,
-                        self.ov_cache_dir.as_deref(),
+                        compile_prompt_len,
+                        compile_response_len,
+                        stateful_cache_dir,
                     )?;
                     pipeline.set_keep_specials(self.keep_specials_for(model_id, model_path));
                     let queue_timeout =
@@ -1182,7 +1235,7 @@ impl EngineFactory for OvEngineFactory {
                         // Resolved from the same values `OvPipeline::new` just
                         // compiled with — the handle's prompt gate reads this,
                         // so it can't drift from the resident graph.
-                        crate::npu_engine::NpuShape::resolve(max_prompt_len, min_response_len),
+                        shape,
                     )?;
                     // Early return skips the attribution at the end of this
                     // function, so attribute the NPU blob here.
@@ -1568,9 +1621,10 @@ impl OvEngineFactory {
 ///
 /// Keyed only for the engines whose KV precision the plugin hashes out of the blob id: the
 /// continuous-batching text engine and the vision pipeline (tag = the precision string the
-/// loader passes, `passed_kv`; `kv-auto` when it passes none), on GPU and CPU. The NPU engines and every
-/// kind without a KV cache keep the root, as does `flat` layout. Used by the loader and by the
-/// prune pass, so both agree on where a model's active blobs live.
+/// loader passes, `passed_kv`; `kv-auto` when it passes none), on GPU and CPU. The NPU engines, the
+/// NVIDIA ones (no KV precision is ever passed there) and every kind without a KV cache keep the
+/// root, as does `flat` layout. Used by the loader and by the prune pass, so both agree on where a
+/// model's active blobs live.
 ///
 /// # Errors
 /// A precision string with no tag. The caller must then give the engine no cache at all: the
@@ -1581,7 +1635,7 @@ pub(crate) fn kv_cache_subdir_for(
     passed_kv: &str,
     keyed: bool,
 ) -> anyhow::Result<Option<&'static str>> {
-    if !keyed || device.starts_with("NPU") {
+    if !keyed || device.starts_with("NPU") || crate::nvidia::is_nvidia_device(device) {
         return Ok(None);
     }
     if !matches!(kind, ModelKind::TextGen | ModelKind::Vision) {
@@ -1818,6 +1872,8 @@ fn resolve_vlm_channel_cap(registered: Option<usize>, max_num_seqs: usize) -> Op
 /// - vision elsewhere: the `scheduler_config` property is passed only with a positive
 ///   `cache_size_gb` or an exact block count; without either, `GenAI`'s own default (off) applies
 ///   → `Some(false)` whatever was requested;
+/// - text or vision on an NVIDIA device (SDPA stateful pipelines, no scheduler): `None`, as on
+///   the NPU;
 /// - every other kind (embedding, reranking, STT, TTS, image, decision): `None`.
 pub(crate) fn applied_prefix_caching(
     kind: ModelKind,
@@ -1826,7 +1882,7 @@ pub(crate) fn applied_prefix_caching(
     cache_size_gb: f64,
     kv_blocks: u64,
 ) -> Option<bool> {
-    let npu = device.starts_with("NPU");
+    let npu = device.starts_with("NPU") || crate::nvidia::is_nvidia_device(device);
     match kind {
         ModelKind::TextGen if !npu => Some(requested),
         ModelKind::Vision if !npu => Some(requested && (cache_size_gb > 0.0 || kv_blocks > 0)),
@@ -3234,16 +3290,19 @@ mod tests {
         let plan = |k, d, p, keyed| plan_cache_dir(Some(root), k, d, p, keyed);
 
         let cb = plan(TextGen, "GPU.1", "u4", true);
-        assert_eq!(cb.engine_dir, format!("{root}/kv-u4"));
+        assert_eq!(cb.engine_dir, tmp.path().join("kv-u4").to_str().unwrap());
         assert_eq!(cb.scope_subdir, Some("kv-u4"));
         assert_eq!(cb.attribution_root.as_deref(), Some(tmp.path()));
         assert!(tmp.path().join("kv-u4").is_dir(), "created up front");
 
         let vlm = plan(Vision, "GPU.1", "u4", true);
-        assert_eq!(vlm.engine_dir, format!("{root}/kv-u4"));
+        assert_eq!(vlm.engine_dir, tmp.path().join("kv-u4").to_str().unwrap());
         assert_eq!(vlm.scope_subdir, Some("kv-u4"));
         let vlm_plugin = plan(Vision, "GPU.1", "", true);
-        assert_eq!(vlm_plugin.engine_dir, format!("{root}/kv-auto"));
+        assert_eq!(
+            vlm_plugin.engine_dir,
+            tmp.path().join("kv-auto").to_str().unwrap()
+        );
 
         for (kind, dev) in [
             (TextGen, "NPU"),

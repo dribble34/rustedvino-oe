@@ -120,8 +120,10 @@ pub(crate) fn parse_precision(s: &str) -> Option<KvPrecision> {
 /// as the engine's precision) when the 4-bit scan ran and the profile confidence is at least
 /// Medium; otherwise the plugin keeps the decision (`passed == ""`, `precision == None`).
 ///
-/// NPU engines take no KV precision. Every other device (CPU, HETERO/AUTO/MULTI specs) keeps
-/// today's behaviour exactly: the global string for text, nothing for vision.
+/// NPU engines take no KV precision, nor do NVIDIA ones (the `OpenVINO` NVIDIA plugin rejects
+/// the property; its KV cache follows the inference precision, f16 by default). Every other
+/// device (CPU, HETERO/AUTO/MULTI specs) keeps today's behaviour exactly: the global string for
+/// text, nothing for vision.
 /// `PassMode::Plugin` restores that pass-through on GPU as well, while the resolved
 /// precision stays available for the gate.
 pub(crate) fn resolve_kv_precision(
@@ -134,7 +136,7 @@ pub(crate) fn resolve_kv_precision(
 ) -> KvResolution {
     let dev = device.to_ascii_uppercase();
     let legacy_pass = legacy_pass(path, global);
-    if dev.starts_with("NPU") {
+    if dev.starts_with("NPU") || crate::nvidia::is_nvidia_device(&dev) {
         return KvResolution {
             precision: None,
             rule_guess: None,

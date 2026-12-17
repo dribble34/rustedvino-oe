@@ -3836,6 +3836,16 @@ pub(crate) fn validate_speculative_pairing(
          uses the static LLMPipeline, not ContinuousBatchingPipeline, and has no \
          draft support"
     );
+    if let Some(reason) = crate::nvidia::no_batching_reason(target_device) {
+        anyhow::bail!("speculative decoding is not supported on {target_device}: {reason}");
+    }
+    if let Some(draft_device) = spec.draft_device.as_deref()
+        && let Some(reason) = crate::nvidia::no_batching_reason(draft_device)
+    {
+        anyhow::bail!(
+            "speculative decoding draft_device {draft_device} is not supported: {reason}"
+        );
+    }
     anyhow::ensure!(
         template::read_moe_num_experts(target_dir).is_none(),
         "speculative decoding target is a MoE model — measured as a net \
@@ -4502,7 +4512,9 @@ fn warn_if_vram_ungated(
     domain: &str,
     domain_budget_gb: Option<f64>,
 ) -> bool {
-    let accelerator = device.starts_with("GPU") || device.starts_with("NPU");
+    let accelerator = device.starts_with("GPU")
+        || device.starts_with("NPU")
+        || crate::nvidia::is_nvidia_device(device);
     let gated_domain = domain_budget_gb.is_some_and(|total| total > 0.0);
     if !(accelerator && gated_domain && vram_gb <= 0.0) {
         return false;
@@ -16834,7 +16846,10 @@ pub(crate) mod tests {
             scan(&root.join(sub), &mut hits, &mut refs);
         }
         assert_eq!(hits.len(), 1, "only the const holds the text: {hits:?}");
-        assert!(hits[0].ends_with("model_manager/mod.rs"), "{hits:?}");
+        assert!(
+            std::path::Path::new(&hits[0]).ends_with("model_manager/mod.rs"),
+            "{hits:?}"
+        );
         assert_eq!(refs, 1, "one refusal builds the phrase");
         assert!(!live_memory_refusal(
             "insufficient VRAM: … this load can never fit, nothing was evicted"

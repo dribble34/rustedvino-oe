@@ -12,6 +12,11 @@
 // real SIGTERM against the shared test binary would risk affecting other
 // tests running at the same time. Sending SIGTERM to a dedicated child
 // process's own PID is safe.
+//
+// Windows: an operator's stop is the supervisor's named stop event (what
+// `rv stop` sets, `rustedvino::win_stop`), and a worker killed from outside is
+// `TerminateProcess` (its own graceful stop is its supervisor's stdin pipe,
+// which a test cannot reach) — `stop_supervisor` / `kill_worker` below.
 // ============================================================
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -27,6 +32,63 @@ fn fake_worker() -> PathBuf {
 
 fn harness() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_supervise_harness"))
+}
+
+/// Ask the supervisor process `pid` to stop, as an operator does: `SIGTERM` on Unix, its named
+/// stop event on Windows.
+fn stop_supervisor(pid: u32) {
+    #[cfg(unix)]
+    {
+        // Safety: `pid` is the caller's own just-spawned child, read immediately before the
+        // call — no PID-reuse window.
+        #[allow(clippy::cast_possible_wrap)]
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    #[cfg(windows)]
+    rustedvino::win_stop::signal(pid).expect("set the supervisor's stop event");
+}
+
+/// End a fake worker from outside, as a crash or an operator's kill would: `SIGTERM` (whose
+/// default disposition kills it) on Unix, `TerminateProcess` on Windows.
+fn kill_worker(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `pid` is the fake worker the test's supervisor spawned (it wrote its own pid).
+        #[allow(clippy::cast_possible_wrap)]
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: opens a handle to the worker the test's supervisor spawned; closed below.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        assert!(
+            !handle.is_null(),
+            "open worker {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `handle` is a valid process handle with PROCESS_TERMINATE, closed once.
+        unsafe {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// The pid a fake worker wrote into `<dir>/pid`.
+fn worker_pid(dir: &std::path::Path) -> u32 {
+    std::fs::read_to_string(dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -248,12 +310,7 @@ async fn sigterm_stops_cleanly_without_respawn() {
     let Some(harness_pid) = harness_proc.id() else {
         panic!("harness process has no PID");
     };
-    // Safety: `harness_pid` is our own just-spawned child's PID, read
-    // immediately before the call — no PID-reuse window.
-    #[allow(clippy::cast_possible_wrap)]
-    unsafe {
-        libc::kill(harness_pid as libc::pid_t, libc::SIGTERM);
-    }
+    stop_supervisor(harness_pid);
 
     let start = Instant::now();
     let status = tokio::time::timeout(Duration::from_secs(10), harness_proc.wait())
@@ -363,15 +420,7 @@ async fn stuck_first_gpu_load_after_a_no_teardown_exit_is_killed_by_the_deadline
         t0.elapsed()
     );
     // End the run: stop spawn 3; spawn 4 exits 78 and the supervisor gives up for good.
-    let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid` is the fake worker this test's supervisor spawned (it wrote its own pid).
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    kill_worker(worker_pid(dir.path()));
     let err = tokio::time::timeout(std::time::Duration::from_secs(30), sup)
         .await
         .expect("supervisor did not stop")
@@ -462,15 +511,7 @@ async fn stuck_first_gpu_load_after_health_is_killed_by_the_deadline() {
         "probed after spawn 1's exit 76 and again after the deadline kill of spawn 2"
     );
     // End the run: stop spawn 3; spawn 4 exits 78 and the supervisor gives up for good.
-    let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid` is the fake worker this test's supervisor spawned (it wrote its own pid).
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    kill_worker(worker_pid(dir.path()));
     let err = tokio::time::timeout(std::time::Duration::from_secs(30), sup)
         .await
         .expect("supervisor did not stop")
@@ -524,15 +565,7 @@ async fn a_slow_preload_that_reports_progress_is_not_killed() {
         healthy && spawns == "1",
         "the 5 s preload (health timeout 2 s) must reach healthy on spawn 1 (spawns: {spawns:?})"
     );
-    let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: `pid` is the fake worker this test's supervisor spawned (it wrote its own pid).
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    kill_worker(worker_pid(dir.path()));
     let _ = tokio::time::timeout(Duration::from_secs(30), sup).await;
 }
 
@@ -861,11 +894,7 @@ async fn a_clean_stop_and_a_new_supervisor_restore_nothing() {
         .is_ok();
         assert!(up, "round {round}: worker never came up");
         let pid = proc.id().expect("harness pid");
-        // Safety: our own just-spawned child's PID, read immediately before the call.
-        #[allow(clippy::cast_possible_wrap)]
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
+        stop_supervisor(pid);
         let status = tokio::time::timeout(Duration::from_secs(10), proc.wait())
             .await
             .expect("harness did not stop")

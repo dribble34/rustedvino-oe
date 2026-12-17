@@ -1879,6 +1879,53 @@ async fn run_llm_tts(
                 SubmitResult::EngineDead => return Err(anyhow::anyhow!("LLM engine unavailable")),
             }
         }
+        // The single-stream stateful engine: a text model on an NVIDIA device (GenAI's SDPA
+        // pipeline; the slot defaults pick it like any text model). Also the NPU's static one
+        // when a session names an NPU model explicitly (the slot defaults never pick the NPU).
+        // Same prompt as the CB arm; the engine's own prompt limit is checked first, as the
+        // chat route does (`gate_npu_prompt`).
+        EngineHandleKind::NpuTextGen(npu) => {
+            let mut prompt = crate::prompt_builder::build_prompt(
+                &messages,
+                None, // no tools for voice
+                &chat_ctx.template,
+                &chat_ctx.eos_token,
+                &chat_ctx.bos_token,
+                Some(false), // disable thinking — chain-of-thought silence is fatal for voice UX
+                model_identity,
+            )?;
+            if let Some(pf) = policy.channel_prefill {
+                prompt.push_str(pf);
+            }
+            if crate::handlers::chat::gate_npu_prompt(&npu, &prompt)
+                .await
+                .is_err()
+            {
+                return Err(anyhow::anyhow!(
+                    "prompt too long for model '{llm_model}' — exceeds its prompt limit of {} \
+                     tokens",
+                    npu.max_prompt_len()
+                ));
+            }
+            let mut gen_params = gen_params;
+            gen_params.reasoning = crate::prompt_builder::ReasoningSplit::new(
+                chat_ctx.reasoning_parser,
+                crate::prompt_builder::prompt_ends_in_thinking(&prompt),
+            );
+            match npu
+                .generate(prompt, gen_params, token_tx, Instant::now())
+                .await
+            {
+                SubmitResult::Submitted => {}
+                SubmitResult::AtCapacity => return Err(anyhow::anyhow!("LLM engine at capacity")),
+                SubmitResult::Closing => {
+                    return Err(anyhow::anyhow!(
+                        "LLM model is being unloaded — retry shortly"
+                    ));
+                }
+                SubmitResult::EngineDead => return Err(anyhow::anyhow!("LLM engine unavailable")),
+            }
+        }
         other => {
             return Err(anyhow::anyhow!(
                 "model '{llm_model}' is {:?} — realtime needs a text-gen or vision model",

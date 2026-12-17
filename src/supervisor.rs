@@ -1,12 +1,23 @@
 // ============================================================
-// src/supervisor.rs — crash auto-restart wrapper (`--supervise`, Unix only)
+// src/supervisor.rs — crash auto-restart wrapper (`--supervise`)
 // ============================================================
 // A thin process-lifecycle wrapper: spawns the real server as a child,
 // watches it, and respawns with backoff+cap on crash. Never touches
 // OpenVINO/GPU state itself — that is entirely the worker's job, run in a
-// fresh process each time. Linux-only by design (see `src/lib.rs`'s
-// `#[cfg(unix)]` module gate): the Windows build never compiles this module
-// at all, so it carries zero risk to the Windows cross-build.
+// fresh process each time.
+//
+// Unix and Windows. The few OS-specific pieces sit behind the `os` helpers
+// at the bottom of the file:
+//   * the supervisor's own stop request — `SIGTERM` on Unix; on Windows the
+//     console's Ctrl-C / Ctrl-Break / close / logoff / shutdown events and the
+//     named stop event `rv stop` sets (`win_stop`);
+//   * the worker's graceful stop — `SIGTERM` on Unix; on Windows closing the
+//     worker's stdin pipe (`startup::STOP_PIPE_ENV`), which the kernel also
+//     closes when the supervisor dies (the `PR_SET_PDEATHSIG` stand-in);
+//   * the hard kill — `SIGKILL` / `TerminateProcess`;
+//   * "died abnormally" — a signal on Unix, an NTSTATUS failure exit code
+//     (`0xC0000005` access violation, `0xC0000409` fast-fail abort, ...) on
+//     Windows.
 //
 // See the project's internal engineering log for why this design
 // (vs. systemd `Restart=` or a shell supervisor loop) was chosen, and why a
@@ -16,7 +27,6 @@
 // ============================================================
 
 use std::net::SocketAddr;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
@@ -24,7 +34,11 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{Signal, SignalKind, signal};
+
+use os::{
+    StopSignal, abnormal_end, force_kill, forget_stop_pipe, keep_stop_pipe, request_stop,
+    stop_signal,
+};
 
 use crate::model_manager::{Config, SupervisorConfig};
 
@@ -64,7 +78,7 @@ async fn probe_says_shut_down(
     armed: bool,
     probe: Option<&ProbeCmd>,
     cfg: &SupervisorConfig,
-    sigterm: &mut Signal,
+    sigterm: &mut StopSignal,
 ) -> bool {
     match probe.filter(|_| armed) {
         Some(p) => gpu_readiness(p, cfg, sigterm).await == Readiness::Shutdown,
@@ -100,7 +114,7 @@ enum Readiness {
 async fn gpu_readiness(
     probe: &ProbeCmd,
     cfg: &SupervisorConfig,
-    sigterm: &mut Signal,
+    sigterm: &mut StopSignal,
 ) -> Readiness {
     if cfg.gpu_probe_deadline_secs == 0 {
         return Readiness::Continue;
@@ -112,13 +126,16 @@ async fn gpu_readiness(
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
         terminate_with_supervisor(&mut cmd);
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "GPU readiness probe could not start — starting the worker");
                 return Readiness::Continue;
             }
         };
+        // Windows: held open until the probe is done with; `wait_with_output` would close it at
+        // once, and its end is the probe's stop request. Elsewhere `None`.
+        let _stop_pipe = child.stdin.take();
         let started = Instant::now();
         let waited = tokio::select! {
             r = tokio::time::timeout(limit, child.wait_with_output()) => Some(r),
@@ -243,7 +260,7 @@ pub async fn run_supervised_with_probe(
 ) -> anyhow::Result<()> {
     let mut attempts: Vec<Instant> = Vec::new();
     let mut watchdog_kills: Vec<Instant> = Vec::new();
-    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigterm = stop_signal()?;
     // Set after a worker left without teardown; arms the next worker's first-GPU-load deadline.
     let mut arm_gpu_deadline = false;
     // The readiness probe runs after every no-teardown exit, including one by the first-load
@@ -315,6 +332,8 @@ pub async fn run_supervised_with_probe(
             restore.handed.as_deref(),
         )
         .spawn()?;
+        let worker_pid = child.id();
+        keep_stop_pipe(&mut child);
         let deadline = (arm_gpu_deadline && cfg.gpu_first_load_deadline_secs > 0)
             .then(|| Duration::from_secs(cfg.gpu_first_load_deadline_secs));
         tracing::info!(
@@ -337,6 +356,7 @@ pub async fn run_supervised_with_probe(
             &mut no_teardown,
         )
         .await;
+        forget_stop_pipe(worker_pid);
         end_attempt_progress(&outcome, &progress, &mut restore, cfg, no_teardown);
         // Once per episode: a worker this deadline killed does not arm it again (no loop), but the
         // next worker is still probed first.
@@ -409,13 +429,20 @@ fn worker_command(
 
 /// MR-5d: the worker gets SIGTERM (a graceful drain that frees VRAM — never a hard kill, which
 /// leaves a B60 context hanging) when the supervisor dies, even by `kill -9`; it used to keep
-/// serving orphaned (PPID 1) with nothing saying supervision was gone. Linux only
-/// (`PR_SET_PDEATHSIG`); elsewhere a no-op.
+/// serving orphaned (PPID 1) with nothing saying supervision was gone. Linux: `PR_SET_PDEATHSIG`.
+/// Windows: the worker's stdin becomes a pipe only the supervisor writes to
+/// ([`crate::startup::STOP_PIPE_ENV`]); the kernel closes it when the supervisor exits, however it
+/// exits, and the worker drains on end-of-file. Elsewhere a no-op.
 ///
-/// The signal fires when the *thread* that spawned the child exits. The worker is spawned from
+/// Linux: the signal fires when the *thread* that spawned the child exits. The worker is spawned from
 /// an async task on a tokio runtime worker thread, which lives as long as the runtime, i.e.
 /// the supervisor; never spawn it from `spawn_blocking` (those threads exit when idle).
 fn terminate_with_supervisor(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.stdin(std::process::Stdio::piped())
+            .env(crate::startup::STOP_PIPE_ENV, "1");
+    }
     #[cfg(target_os = "linux")]
     {
         let supervisor = std::process::id();
@@ -436,7 +463,7 @@ fn terminate_with_supervisor(cmd: &mut Command) {
             });
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cmd;
 }
 
@@ -445,7 +472,7 @@ async fn run_one_attempt(
     health_addr: SocketAddr,
     cfg: &SupervisorConfig,
     watchdog_token: &str,
-    sigterm: &mut Signal,
+    sigterm: &mut StopSignal,
     progress: WorkerProgress<'_>,
     no_teardown: &mut bool,
 ) -> AttemptOutcome {
@@ -556,7 +583,9 @@ async fn gpu_deadline_kill(
 /// live GPU context to the kernel, which on the B60 can stall the next process's first GPU work.
 fn left_without_teardown(status: &std::io::Result<ExitStatus>) -> bool {
     match status {
-        Ok(s) => s.signal().is_some() || is_poison_exit(s.code()) || is_ffi_stalled_exit(s.code()),
+        Ok(s) => {
+            abnormal_end(s).is_some() || is_poison_exit(s.code()) || is_ffi_stalled_exit(s.code())
+        }
         Err(_) => false,
     }
 }
@@ -1286,7 +1315,7 @@ async fn probe_health_once(addr: SocketAddr) -> bool {
 /// `LOAD_SETTLE_CAP`, then `teardown_budget(n)` and the exit wait); killing here would skip
 /// `OvCbEngine::Drop` for a worker that was shutting down cleanly.
 async fn shut_down_child(child: &mut Child) -> AttemptOutcome {
-    send_signal(child, libc::SIGTERM);
+    request_stop(child);
     match child.wait().await {
         Ok(status) if status.success() => {
             tracing::info!("SIGTERM received — worker stopped cleanly, exiting (no respawn)");
@@ -1304,7 +1333,7 @@ async fn shut_down_child(child: &mut Child) -> AttemptOutcome {
             // reporting a clean stop.
             tracing::error!(
                 code = ?status.code(),
-                signal = ?status.signal(),
+                signal = ?abnormal_end(&status),
                 "SIGTERM received — worker did NOT exit cleanly during shutdown (no respawn)"
             );
         }
@@ -1333,7 +1362,7 @@ async fn shut_down_child(child: &mut Child) -> AttemptOutcome {
 /// next spawn's first-GPU-load deadline (Fable S8 review, 4).
 async fn hang_kill_child(child: &mut Child, grace: Duration, progress: &Path) -> bool {
     let mut seen = 0;
-    send_signal(child, libc::SIGTERM);
+    request_stop(child);
     let sent = Instant::now();
     let mut kill_at = sent + grace.max(MIN_KILL_GRACE);
     loop {
@@ -1362,24 +1391,9 @@ async fn hang_kill_child(child: &mut Child, grace: Duration, progress: &Path) ->
         waited_secs = sent.elapsed().as_secs(),
         "hung worker still alive after grace — SIGKILL"
     );
-    send_signal(child, libc::SIGKILL);
+    force_kill(child);
     let _ = child.wait().await;
     true
-}
-
-/// Sends `sig` to `child` if it's still known to be running.
-fn send_signal(child: &Child, sig: libc::c_int) {
-    if let Some(pid) = child.id() {
-        // Safety: `pid` comes from `Child::id()` on our own live child handle,
-        // read immediately before the call — this process is the parent that
-        // spawned it, so the PID cannot have been reused by an unrelated
-        // process out from under us between the read and the `kill(2)`.
-        #[allow(clippy::cast_possible_wrap)]
-        let pid = pid as libc::pid_t;
-        unsafe {
-            libc::kill(pid, sig);
-        }
-    }
 }
 
 /// Whether a worker exit code is the deliberate GPU-poisoned exit.
@@ -1439,7 +1453,7 @@ fn log_exit(status: std::io::Result<ExitStatus>) {
             );
         }
         Ok(status) => {
-            tracing::error!(code = ?status.code(), signal = ?status.signal(), "worker exited");
+            tracing::error!(code = ?status.code(), signal = ?abnormal_end(&status), "worker exited");
         }
         Err(e) => tracing::error!(error = %e, "error waiting for worker"),
     }
@@ -1499,6 +1513,160 @@ fn backoff_delay(prior_failures: usize, cfg: &SupervisorConfig) -> Option<Durati
     let shift = (prior_failures - 1).min(32);
     let secs = cfg.backoff_base_secs.saturating_mul(1_u64 << shift);
     Some(Duration::from_secs(secs.min(cfg.backoff_max_secs)))
+}
+
+/// The OS-specific halves of the supervisor (see the file header).
+#[cfg(unix)]
+mod os {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    use tokio::process::Child;
+
+    /// The supervisor's own stop request: `SIGTERM`.
+    pub(super) type StopSignal = tokio::signal::unix::Signal;
+
+    pub(super) fn stop_signal() -> std::io::Result<StopSignal> {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    }
+
+    /// Windows keeps the worker's stop pipe aside; Unix stops it with a signal and has none.
+    #[allow(clippy::missing_const_for_fn)] // same signature as the Windows twin
+    pub(super) fn keep_stop_pipe(_child: &mut Child) {}
+
+    #[allow(clippy::missing_const_for_fn)] // same signature as the Windows twin
+    pub(super) fn forget_stop_pipe(_pid: Option<u32>) {}
+
+    /// Asks the worker to stop gracefully: `SIGTERM`.
+    pub(super) fn request_stop(child: &mut Child) {
+        send_signal(child, libc::SIGTERM);
+    }
+
+    /// Ends the worker now: `SIGKILL`.
+    pub(super) fn force_kill(child: &mut Child) {
+        send_signal(child, libc::SIGKILL);
+    }
+
+    /// The signal that ended the process, if one did (a crash, the OOM killer, a kill).
+    #[allow(clippy::trivially_copy_pass_by_ref)] // same signature as the Windows twin
+    pub(super) fn abnormal_end(status: &ExitStatus) -> Option<i32> {
+        status.signal()
+    }
+
+    /// Sends `sig` to `child` if it's still known to be running.
+    fn send_signal(child: &Child, sig: libc::c_int) {
+        if let Some(pid) = child.id() {
+            // Safety: `pid` comes from `Child::id()` on our own live child handle,
+            // read immediately before the call — this process is the parent that
+            // spawned it, so the PID cannot have been reused by an unrelated
+            // process out from under us between the read and the `kill(2)`.
+            #[allow(clippy::cast_possible_wrap)]
+            let pid = pid as libc::pid_t;
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        }
+    }
+}
+
+/// The OS-specific halves of the supervisor (see the file header).
+#[cfg(windows)]
+mod os {
+    use std::process::ExitStatus;
+
+    use tokio::process::Child;
+    use tokio::signal::windows as console;
+
+    /// The supervisor's own stop request: any console stop event (Ctrl-C, Ctrl-Break, closing the
+    /// console, logoff, shutdown) or the named stop event ([`crate::win_stop`]) `rv stop` sets.
+    #[allow(clippy::struct_field_names)] // they ARE the console's ctrl events
+    pub(super) struct StopSignal {
+        ctrl_c: console::CtrlC,
+        ctrl_break: console::CtrlBreak,
+        ctrl_close: console::CtrlClose,
+        ctrl_logoff: console::CtrlLogoff,
+        ctrl_shutdown: console::CtrlShutdown,
+    }
+
+    impl StopSignal {
+        /// Resolves on the next stop request (`Some`, like `Signal::recv`). Cancel-safe: each
+        /// console stream's `recv` is.
+        pub(super) async fn recv(&mut self) -> Option<()> {
+            tokio::select! {
+                r = self.ctrl_c.recv() => r,
+                r = self.ctrl_break.recv() => r,
+                r = self.ctrl_close.recv() => r,
+                r = self.ctrl_logoff.recv() => r,
+                r = self.ctrl_shutdown.recv() => r,
+                () = crate::startup::stop_requested() => Some(()),
+            }
+        }
+    }
+
+    pub(super) fn stop_signal() -> std::io::Result<StopSignal> {
+        if let Err(e) = crate::win_stop::install(crate::startup::request_shutdown) {
+            tracing::warn!(error = %e, "no named stop event: rv stop cannot reach this supervisor");
+        }
+        Ok(StopSignal {
+            ctrl_c: console::ctrl_c()?,
+            ctrl_break: console::ctrl_break()?,
+            ctrl_close: console::ctrl_close()?,
+            ctrl_logoff: console::ctrl_logoff()?,
+            ctrl_shutdown: console::ctrl_shutdown()?,
+        })
+    }
+
+    /// The workers' stop pipes (their stdin), by PID, kept out of `Child`: `Child::wait` closes
+    /// the stdin it holds before it waits, and that end-of-file is the worker's stop request,
+    /// so a pipe left in `Child` would stop every worker the moment the supervisor waited on it.
+    static STOP_PIPES: std::sync::Mutex<Vec<(u32, tokio::process::ChildStdin)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn stop_pipes() -> std::sync::MutexGuard<'static, Vec<(u32, tokio::process::ChildStdin)>> {
+        STOP_PIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Moves a just-spawned worker's stop pipe out of `child`, open until [`request_stop`] or
+    /// [`forget_stop_pipe`].
+    pub(super) fn keep_stop_pipe(child: &mut Child) {
+        if let (Some(pid), Some(pipe)) = (child.id(), child.stdin.take()) {
+            let mut pipes = stop_pipes();
+            pipes.retain(|(p, _)| *p != pid);
+            pipes.push((pid, pipe));
+        }
+    }
+
+    /// Closes the pipe of a worker that has ended (a crash leaves it open otherwise).
+    pub(super) fn forget_stop_pipe(pid: Option<u32>) {
+        if let Some(pid) = pid {
+            stop_pipes().retain(|(p, _)| *p != pid);
+        }
+    }
+
+    /// Asks the worker to stop gracefully: closes its stdin pipe (end-of-file is its stop
+    /// request, see `startup::watch_stop_pipe`). Idempotent.
+    pub(super) fn request_stop(child: &mut Child) {
+        drop(child.stdin.take());
+        forget_stop_pipe(child.id());
+    }
+
+    /// Ends the worker now: `TerminateProcess`.
+    pub(super) fn force_kill(child: &mut Child) {
+        if let Err(e) = child.start_kill() {
+            tracing::warn!(error = %e, "could not terminate the worker");
+        }
+    }
+
+    /// The NTSTATUS failure code a crash leaves as the exit code (severity bits `11`:
+    /// `0xC0000005` access violation, `0xC0000409` a fast-fail `abort()`, `0xC00000FD` stack
+    /// overflow, `0xC0000374` heap corruption, ...), named when known. A process ended by
+    /// `taskkill /F` exits 1 and is indistinguishable from an error exit.
+    #[allow(clippy::trivially_copy_pass_by_ref)] // same signature as the Unix twin
+    pub(super) fn abnormal_end(status: &ExitStatus) -> Option<String> {
+        crate::win_status::describe_failure(status.code()?)
+    }
 }
 
 #[cfg(test)]
@@ -1735,6 +1903,7 @@ mod tests {
     }
 
     /// Only 75, 76 and a signal count as a no-teardown exit; a clean 0, an error 1 and 78 do not.
+    #[cfg(unix)]
     #[test]
     fn no_teardown_exits_are_75_76_and_signals() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -1748,6 +1917,23 @@ mod tests {
         assert!(left_without_teardown(&Ok(
             std::process::ExitStatus::from_raw(9)
         )));
+    }
+
+    /// Windows: 75, 76 and a crash status (an NTSTATUS failure code: access violation,
+    /// fail-fast, ...) count as a no-teardown exit; 0, 1 (also `TerminateProcess`' code from the
+    /// supervisor's force kill) and 78 do not.
+    #[cfg(windows)]
+    #[test]
+    fn no_teardown_exits_are_75_76_and_crash_statuses() {
+        use std::os::windows::process::ExitStatusExt as _;
+        let code = |c: u32| Ok(std::process::ExitStatus::from_raw(c));
+        assert!(left_without_teardown(&code(75)));
+        assert!(left_without_teardown(&code(76)));
+        assert!(!left_without_teardown(&code(0)));
+        assert!(!left_without_teardown(&code(1)));
+        assert!(!left_without_teardown(&code(78)));
+        assert!(left_without_teardown(&code(0xC000_0005)));
+        assert!(left_without_teardown(&code(0xC000_0409)));
     }
 
     #[test]

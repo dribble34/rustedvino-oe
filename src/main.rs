@@ -237,17 +237,16 @@ async fn async_main() -> anyhow::Result<()> {
     // with backoff+cap on crash (src/supervisor.rs). Checked before the
     // crash handler installs below — that handler is for the worker's
     // OpenVINO threads, not this thin parent, which never touches OpenVINO.
-    // Linux-only: the module doesn't exist in a Windows build, so a
-    // Windows binary fails loud here instead of silently ignoring the flag
-    // or hitting an unresolved path.
+    // Unix and Windows; any other target fails loud here instead of silently
+    // ignoring the flag.
     if std::env::args().any(|a| a == "--supervise") {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let config_path = rustedvino::startup::resolve_config_path()
                 .map_err(|e| rustedvino::startup::config_fatal(&e))?;
             return rustedvino::supervisor::run(&config_path).await;
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             anyhow::bail!(
                 "--supervise is not supported on this platform yet — run the binary directly"
@@ -255,12 +254,22 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    // Catch native SIGSEGV/SIGABRT/SIGBUS/SIGILL (e.g. an OpenVINO C++ crash
-    // on a model's engine thread) and log a marker + backtrace before the
-    // process dies, instead of vanishing with nothing but a `dmesg` line.
+    // A worker the Windows supervisor spawned: end-of-file on stdin is its stop request (the
+    // SIGTERM of Windows, see `startup::STOP_PIPE_ENV`). A no-op unless the supervisor set it.
+    rustedvino::startup::watch_stop_pipe();
+    // Windows: the named stop event `rv stop` sets (there is no SIGTERM to send).
+    #[cfg(windows)]
+    if let Err(e) = rustedvino::win_stop::install(rustedvino::startup::request_shutdown) {
+        tracing::warn!(error = %e, "no named stop event: rv stop cannot reach this server");
+    }
+
+    // Catch native crashes (e.g. an OpenVINO C++ crash on a model's engine
+    // thread) and log a marker + backtrace before the process dies, instead
+    // of vanishing with nothing but a `dmesg` line (Unix: SIGSEGV/SIGABRT/
+    // SIGBUS/SIGILL; Windows: unhandled SEH exceptions and abort()).
     // Installed before any engine thread spawns so every one of them is
-    // covered. Unix-only for now (see crash_handler module doc).
-    #[cfg(unix)]
+    // covered.
+    #[cfg(any(unix, windows))]
     rustedvino::crash_handler::install();
 
     // ── Early-exit device-query flags ───────────────────────────────────

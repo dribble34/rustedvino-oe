@@ -20,5 +20,20 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# `rv status/start/stop` on Windows: port owner, process tree and image, the
+# server's named stop event, OS randomness for a fresh admin key (src/win.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"

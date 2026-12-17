@@ -61,7 +61,7 @@ fn fail(ctx: &Ctx, headline: &str, lines: &[(&str, String)]) -> i32 {
     1
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// The `port` the *server* will bind: the config's own value, else the
 /// built-in default. `rv`'s resolved port can differ (`--port`, `RV_PORT`),
 /// but the server only ever reads the config.
@@ -77,13 +77,21 @@ fn config_port(config: &Path) -> u16 {
 }
 
 /// The server executable shipped next to `rv`: the launcher script (sets the
-/// library paths) in a bundle, else a bare binary.
+/// library paths) in a Linux bundle, else a bare binary (`rustedvino.exe` on
+/// Windows, where the `OpenVINO` DLLs next to it need no launcher).
 fn server_exe() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     ["rustedvino", "rustedvino-bin"]
         .iter()
-        .map(|n| dir.join(n))
+        .map(|n| dir.join(format!("{n}{}", std::env::consts::EXE_SUFFIX)))
         .find(|p| p.is_file())
+}
+
+/// The name `rv stop` gives the server's stop event on Windows (where there is no `SIGTERM`):
+/// a copy of the server's `win_stop::event_name`, pinned to it by `tests/rv_stop_contract.rs`.
+#[must_use]
+pub fn stop_event_name(pid: u32) -> String {
+    format!("Local\\RustedVINO-stop-{pid}")
 }
 
 /// `<exe> --version`, trimmed. `None` when it cannot be run.
@@ -150,7 +158,7 @@ pub fn restart(ctx: &Ctx, force: bool) -> i32 {
     run::restart(ctx, force)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod run {
     use super::{Ctx, fail};
 
@@ -175,11 +183,10 @@ mod run {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod run {
     use std::fmt::Write as _;
     use std::io::{Read, Seek, SeekFrom};
-    use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -230,7 +237,12 @@ mod run {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    fn pid_alive(pid: u32) -> bool {
+        crate::win::pid_alive(pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn pid_alive(_pid: u32) -> bool {
         false
     }
@@ -242,7 +254,15 @@ mod run {
             .is_ok_and(|raw| raw.split(|b| *b == 0).any(|a| a == b"--supervise"))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Whether the process runs under `--supervise`. Windows cannot read another process's
+    /// command line without poking at its memory, so: the supervisor is the server process
+    /// whose child is a server process too (its worker), and a worker is one whose parent is.
+    #[cfg(windows)]
+    fn was_supervised(pid: u32) -> bool {
+        proc::in_supervised_pair(pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn was_supervised(_pid: u32) -> bool {
         false
     }
@@ -271,7 +291,24 @@ mod run {
             .collect()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// PIDs of server processes whose executable sits in `dir` (Windows has no launcher that
+    /// changes directory: the image path itself says which bundle a server came from).
+    #[cfg(windows)]
+    fn servers_running_in(dir: &Path) -> Vec<u32> {
+        let want = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        crate::win::processes()
+            .into_iter()
+            .filter(|p| proc::is_server_exe_name(&p.exe_name))
+            .filter(|p| {
+                crate::win::image_path(p.pid)
+                    .and_then(|img| std::fs::canonicalize(img.parent()?).ok())
+                    .is_some_and(|d| d == want)
+            })
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn servers_running_in(_dir: &Path) -> Vec<u32> {
         Vec::new()
     }
@@ -293,6 +330,12 @@ mod run {
             "wait and run `rv status`, watch the log, or stop it with `rv stop` (that also works \
              while models are still loading)"
                 .to_owned()
+        } else if cfg!(windows) {
+            format!(
+                "wait and run `rv status`, watch the log, or stop pid {pid} where it was started \
+                 (Ctrl-C in its console) (`rv stop` cannot identify a server it did not start \
+                 with this config)"
+            )
         } else {
             format!(
                 "wait and run `rv status`, watch the log, or end that process by hand with \
@@ -351,9 +394,14 @@ mod run {
                 &[
                     (
                         "note",
-                        "rv looks for $RUSTEDVINO_CONFIG, then a config.json next to rv, then \
-                         /opt/rustedvino/config.json"
-                            .to_owned(),
+                        if cfg!(windows) {
+                            "rv looks for %RUSTEDVINO_CONFIG%, then a config.json next to rv, then \
+                             %LOCALAPPDATA%\\RustedVINO\\config.json"
+                        } else {
+                            "rv looks for $RUSTEDVINO_CONFIG, then a config.json next to rv, then \
+                             /opt/rustedvino/config.json"
+                        }
+                        .to_owned(),
                     ),
                     (
                         "help",
@@ -407,10 +455,21 @@ mod run {
         Ok(exe)
     }
 
+    /// Fills `buf` from the kernel's random source.
+    #[cfg(unix)]
+    fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+        std::fs::File::open("/dev/urandom")?.read_exact(buf)
+    }
+
+    #[cfg(windows)]
+    fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+        crate::win::fill_random(buf)
+    }
+
     /// A fresh random admin key: `rv-` plus 48 hex digits from the kernel's random source.
     fn random_admin_key() -> std::io::Result<String> {
         let mut bytes = [0_u8; 24];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        fill_random(&mut bytes)?;
         let mut key = String::from("rv-");
         for b in bytes {
             let _ = write!(key, "{b:02x}");
@@ -425,19 +484,19 @@ mod run {
         format!("{{\n  \"api_keys\": [],\n  \"admin_api_keys\": [\"{admin_key}\"]\n}}\n")
     }
 
-    /// Creates `path` (mode 0600) with a random admin key unless something already sits there.
-    /// `Ok(true)` when it was created. The server reads the file only at start, and without it every
-    /// `/v1/admin/*` route answers 503 for the whole run, so `rv start` makes sure it exists first.
+    /// Creates `path` (mode 0600; on Windows the directory's inherited ACL, which under the user
+    /// profile admits only that user, administrators and `SYSTEM`) with a random admin key unless
+    /// something already sits there. `Ok(true)` when it was created. The server reads the file
+    /// only at start, and without it every `/v1/admin/*` route answers 503 for the whole run, so
+    /// `rv start` makes sure it exists first.
     fn create_keys_file_if_missing(path: &Path) -> std::io::Result<bool> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let text = new_keys_file_text(&random_admin_key()?);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(path) {
             Ok(mut f) => {
                 f.write_all(text.as_bytes())?;
                 Ok(true)
@@ -496,10 +555,15 @@ mod run {
         cmd.env("RUSTEDVINO_CONFIG", config)
             .stdin(Stdio::null())
             .stdout(log)
-            .stderr(log_err)
-            // Own process group: a Ctrl-C in this terminal, or rv exiting,
-            // must not take the server with it.
-            .process_group(0);
+            .stderr(log_err);
+        detach(&mut cmd);
+        // The Linux launcher `cd`s into the bundle before it starts the server; on Windows rv
+        // starts `rustedvino.exe` itself, so it does the same: the config's relative paths
+        // (`./models`, the templates) mean the bundle, wherever rv was run from.
+        #[cfg(windows)]
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
         if supervise {
             cmd.arg("--supervise");
         }
@@ -515,7 +579,7 @@ mod run {
         };
         // Best effort: lets `rv stop` find the server while it is still loading
         // models and not yet listening (D-02).
-        let _ = std::fs::write(&ctx.pid_file, child.id().to_string());
+        let _ = std::fs::write(&ctx.pid_file, proc::pid_file_text(child.id(), config));
         println!(
             "starting rustedvino (pid {}){}, log: {}",
             child.id(),
@@ -523,6 +587,26 @@ mod run {
             log_path.display()
         );
         wait_until_up(ctx, &mut child, &log_path, run_start)
+    }
+
+    /// Own process group: a Ctrl-C in this terminal, or rv exiting, must not take the server
+    /// with it.
+    #[cfg(unix)]
+    fn detach(cmd: &mut Command) {
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+    }
+
+    /// Windows: a console of its own, never shown (`CREATE_NO_WINDOW`; its worker inherits it, so
+    /// no window pops up under `--supervise` either), in a process group of its own. Ctrl-C in
+    /// this terminal, closing it, or rv exiting does not reach the server; `rv stop` does, through
+    /// the server's named stop event.
+    #[cfg(windows)]
+    fn detach(cmd: &mut Command) {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        std::os::windows::process::CommandExt::creation_flags(
+            cmd,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        );
     }
 
     /// True when the server exited cleanly while `rv start` was still waiting for it. The server
@@ -715,7 +799,7 @@ mod run {
             && state.source == proc::Source::PidFile
             && state
                 .main_pid
-                .is_some_and(|p| proc::runs_config(p, &ctx.res.config_file)))
+                .is_some_and(|p| proc::runs_config(p, &ctx.res.config_file, &ctx.pid_file)))
         .then_some(state)
     }
 
@@ -790,23 +874,87 @@ mod run {
         signal_and_wait(ctx, pid)
     }
 
-    /// SIGTERM `pid` (via `kill`, which keeps `unsafe` and libc out of rv) and
-    /// wait for it to exit.
+    /// Asks `pid` to shut down: SIGTERM, via `kill`, which keeps `unsafe` and libc out of rv's
+    /// Unix side. `Err` = why it could not be asked.
+    #[cfg(unix)]
+    fn request_stop(pid: u32) -> Result<(), String> {
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        if sent.is_ok_and(|s| s.success()) {
+            Ok(())
+        } else {
+            Err("it may belong to another user, or have just exited".to_owned())
+        }
+    }
+
+    /// Windows has no SIGTERM: sets the server's named stop event (`Local\RustedVINO-stop-<pid>`,
+    /// which the server and the supervisor create at start), the same graceful drain.
+    #[cfg(windows)]
+    fn request_stop(pid: u32) -> Result<(), String> {
+        let name = super::stop_event_name(pid);
+        crate::win::set_event(&name).map_err(|e| {
+            format!(
+                "{name}: {e} - it may have just exited, run in another logon session (a service), \
+                 or be a rustedvino build without the Windows stop event"
+            )
+        })
+    }
+
+    /// What `stop` says when the server outlives its stop wait: the two hangs that do that, and
+    /// why a hard kill of a server holding a GPU is a last resort.
+    fn stop_timeout_notes(pid: u32) -> Vec<(&'static str, String)> {
+        let mut notes = vec![(
+            "note",
+            "a stop waits up to 10 min for a model load that is still running (the server's log \
+             says \"waiting for it to finish\"; rv follows only the log next to config.json) - \
+             give it that time. Otherwise a request may be stuck in a device call (an NPU Whisper \
+             hang, or a GPU driver hang after an earlier kill)"
+                .to_owned(),
+        )];
+        if cfg!(windows) {
+            notes.push((
+                "help",
+                "do NOT end it with Task Manager or `taskkill /F` while a GPU model is loaded or \
+                 loading: a hard kill skips the device teardown. Check `rv status` and the event \
+                 log (a display-driver reset shows there as a TDR), wait, or reboot"
+                    .to_owned(),
+            ));
+            notes.push((
+                "help",
+                format!(
+                    "CPU/NPU-only server, no GPU model loaded or loading: `taskkill /PID {pid} /F` \
+                     is safe"
+                ),
+            ));
+        } else {
+            notes.push((
+                "help",
+                "do NOT kill -9 a server with a GPU model loaded: on 2026-10-23 that left \
+                 the B60 hung for ~55 min. Check `rv status` and the kernel log \
+                 (`journalctl -k | grep xe`), wait for the driver to reset, or reboot"
+                    .to_owned(),
+            ));
+            notes.push((
+                "help",
+                format!(
+                    "CPU/NPU-only server, no GPU model loaded or loading: kill -9 {pid} is safe"
+                ),
+            ));
+        }
+        notes
+    }
+
+    /// Asks `pid` to stop ([`request_stop`]) and waits for it to exit.
     fn signal_and_wait(ctx: &Ctx, pid: u32) -> i32 {
         // D-04 S8: the server says when its stop waits for a model load; follow its log from here.
         let log_path = ctx.res.config_file.with_file_name("rustedvino.log");
         let mut offset = std::fs::metadata(&log_path).map_or(0, |m| m.len());
-        let sent = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        if !sent.is_ok_and(|s| s.success()) {
+        if let Err(why) = request_stop(pid) {
             return fail(
                 ctx,
                 &format!("could not signal pid {pid}"),
-                &[(
-                    "note",
-                    "it may belong to another user, or have just exited".to_owned(),
-                )],
+                &[("note", why)],
             );
         }
         println!("stopping rustedvino (pid {pid}) ...");
@@ -839,32 +987,15 @@ mod run {
         fail(
             ctx,
             &format!(
-                "pid {pid} is still running {:.0} s after SIGTERM",
-                t0.elapsed().as_secs_f64()
+                "pid {pid} is still running {:.0} s after {}",
+                t0.elapsed().as_secs_f64(),
+                if cfg!(windows) {
+                    "the stop request"
+                } else {
+                    "SIGTERM"
+                }
             ),
-            &[
-                (
-                    "note",
-                    "a stop waits up to 10 min for a model load that is still running (the \
-                     server's log says \"waiting for it to finish\"; rv follows only the log next \
-                     to config.json) - give it that time. Otherwise a request may be stuck in a \
-                     device call (an NPU Whisper hang, or a GPU driver hang after an earlier kill)"
-                        .to_owned(),
-                ),
-                (
-                    "help",
-                    "do NOT kill -9 a server with a GPU model loaded: on 2026-10-23 that left \
-                     the B60 hung for ~55 min. Check `rv status` and the kernel log \
-                     (`journalctl -k | grep xe`), wait for the driver to reset, or reboot"
-                        .to_owned(),
-                ),
-                (
-                    "help",
-                    format!(
-                        "CPU/NPU-only server, no GPU model loaded or loading: kill -9 {pid} is safe"
-                    ),
-                ),
-            ],
+            &stop_timeout_notes(pid),
         )
     }
 
@@ -898,15 +1029,21 @@ mod run {
         start(ctx, supervised)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     mod tests {
+        #[cfg(target_os = "linux")]
+        use super::cgroup_is_service;
         use super::{
-            cgroup_is_service, create_keys_file_if_missing, new_log_lines, preload_allowances,
-            read_run_log, startup_reason, stopped_before_ready,
+            create_keys_file_if_missing, new_log_lines, preload_allowances, read_run_log,
+            startup_reason, stopped_before_ready,
         };
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
         use std::process::ExitStatus;
 
         /// Opus review of 0.8.4: the refusal must not promise an `rv stop` that cannot find the
@@ -916,7 +1053,11 @@ mod run {
             assert!(super::refusal_help(true, 7).contains("`rv stop`"));
             assert!(!super::refusal_help(true, 7).contains("kill"));
             let h = super::refusal_help(false, 4242);
-            assert!(h.contains("kill 4242"), "{h}");
+            if cfg!(windows) {
+                assert!(h.contains("pid 4242") && h.contains("Ctrl-C"), "{h}");
+            } else {
+                assert!(h.contains("kill 4242"), "{h}");
+            }
             assert!(h.contains("cannot identify"), "{h}");
         }
 
@@ -951,12 +1092,22 @@ mod run {
 
         /// D-04: a clean exit during start means the server was told to shut down while it was
         /// loading models (the server exits 0 only then); any other status is a real failure.
+        #[cfg(unix)]
         #[test]
         fn exit_zero_during_start_is_a_stop_not_a_failure() {
             assert!(stopped_before_ready(ExitStatus::from_raw(0)));
             assert!(!stopped_before_ready(ExitStatus::from_raw(1 << 8)));
             // killed by a signal (SIGKILL)
             assert!(!stopped_before_ready(ExitStatus::from_raw(9)));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn exit_zero_during_start_is_a_stop_not_a_failure() {
+            assert!(stopped_before_ready(ExitStatus::from_raw(0)));
+            assert!(!stopped_before_ready(ExitStatus::from_raw(1)));
+            // an access violation (the Windows SIGSEGV)
+            assert!(!stopped_before_ready(ExitStatus::from_raw(0xC000_0005)));
         }
 
         #[test]
@@ -1005,8 +1156,11 @@ mod run {
                 key,
                 "keys must not repeat"
             );
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+            #[cfg(unix)]
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
             std::fs::write(&path, "{\"api_keys\":[\"k\"],\"admin_api_keys\":[]}").unwrap();
             assert!(!create_keys_file_if_missing(&path).unwrap());
             assert!(std::fs::read_to_string(&path).unwrap().contains("\"k\""));
@@ -1073,6 +1227,7 @@ mod run {
             }
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_service_cgroup_is_systemd_managed() {
             assert!(cgroup_is_service(
@@ -1080,6 +1235,7 @@ mod run {
             ));
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_terminal_scope_is_not() {
             // The user manager is itself `user@1000.service`, but the process

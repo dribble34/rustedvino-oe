@@ -175,6 +175,18 @@ impl DeviceInventory {
         let names = ov_cb::list_devices();
         let mut cache = TierCache::load();
         let mut cache_dirty = false;
+        // NVIDIA plugin devices report no memory size or PCI address; NVML does (empty without
+        // an NVIDIA driver). Read once for all of them.
+        let nvml_gpus = if names.iter().any(|n| crate::nvidia::is_nvidia_device(n)) {
+            crate::nvidia::nvml::gpus()
+        } else {
+            Vec::new()
+        };
+        let nvidia_count = names
+            .iter()
+            .filter(|n| crate::nvidia::is_nvidia_device(n))
+            .count();
+        warn_if_nvidia_plugin_missing(&names);
 
         let devices = names
             .into_iter()
@@ -186,11 +198,20 @@ impl DeviceInventory {
                     &name,
                     ov_cb::device_property(&name, "DEVICE_TYPE").as_deref(),
                 );
-                let total_mem_gb = query_total_mem_gb(&name, kind);
-                let pdev = matches!(kind, DeviceKind::DiscreteGpu | DeviceKind::IntegratedGpu)
-                    .then(|| ov_cb::device_property(&name, "DEVICE_PCI_INFO"))
-                    .flatten()
-                    .and_then(|info| crate::gpu_memory::pdev_from_pci_info(&info));
+                let nvml = crate::nvidia::is_nvidia_device(&name)
+                    .then(|| nvml_match(&name, &nvml_gpus, nvidia_count))
+                    .flatten();
+                let total_mem_gb = query_total_mem_gb(&name, kind).or_else(|| {
+                    nvml.filter(|g| g.total_bytes > 0)
+                        .map(|g| crate::os_memory::bytes_to_gb(g.total_bytes))
+                });
+                let pdev = match nvml {
+                    Some(g) => g.pdev.clone(),
+                    None => matches!(kind, DeviceKind::DiscreteGpu | DeviceKind::IntegratedGpu)
+                        .then(|| ov_cb::device_property(&name, "DEVICE_PCI_INFO"))
+                        .flatten()
+                        .and_then(|info| crate::gpu_memory::pdev_from_pci_info(&info)),
+                };
 
                 let (tier, learned) = resolve_tier(&name, &full_name, kind, overrides, &cache);
                 if let Some(t) = learned {
@@ -332,17 +353,70 @@ impl DeviceInventory {
     }
 }
 
+/// The NVML GPU behind the `OpenVINO` NVIDIA device `name`: matched by CUDA UUID
+/// (`DEVICE_UUID`, which the NVIDIA plugin reports); with a single NVIDIA device and a single
+/// NVML GPU, that one. `None` without NVML or when the match is ambiguous.
+fn nvml_match<'a>(
+    name: &str,
+    gpus: &'a [crate::nvidia::nvml::GpuInfo],
+    nvidia_devices: usize,
+) -> Option<&'a crate::nvidia::nvml::GpuInfo> {
+    let uuid =
+        ov_cb::device_property(name, "DEVICE_UUID").and_then(|u| crate::nvidia::normalize_uuid(&u));
+    if let Some(uuid) = uuid
+        && let Some(g) = gpus
+            .iter()
+            .find(|g| g.uuid.as_deref() == Some(uuid.as_str()))
+    {
+        return Some(g);
+    }
+    (nvidia_devices == 1 && gpus.len() == 1).then(|| &gpus[0])
+}
+
+/// One warning when the machine has NVIDIA GPUs (NVML sees them) but `OpenVINO` enumerated no
+/// `NVIDIA` device: the plugin is not registered, or it failed to load (a missing CUDA / cuDNN
+/// DLL, a plugin built against another `OpenVINO`). Says which, from the plugin's own error.
+fn warn_if_nvidia_plugin_missing(names: &[String]) {
+    if names.iter().any(|n| crate::nvidia::is_nvidia_device(n)) || !crate::nvidia::nvml::available()
+    {
+        return;
+    }
+    let gpus = crate::nvidia::nvml::gpus();
+    if gpus.is_empty() {
+        return;
+    }
+    let cards = gpus
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = ov_cb::plugin_load_error("NVIDIA")
+        .unwrap_or_else(|| "the plugin loads but enumerates no device".to_owned());
+    tracing::warn!(
+        nvidia_gpus = %cards,
+        reason = %reason,
+        "NVIDIA GPU(s) found, but OpenVINO has no NVIDIA device: models cannot run on them. \
+         Build the OpenVINO NVIDIA plugin for this OpenVINO release and register it in \
+         plugins.xml next to the OpenVINO runtime (see NVIDIA.md)"
+    );
+}
+
 /// Classifies a device into a [`DeviceKind`] from its name and `DEVICE_TYPE`.
 ///
 /// The name prefix decides CPU vs NPU vs GPU; `DEVICE_TYPE` (`"DISCRETE"` /
 /// `"INTEGRATED"`) then splits the GPU case. A GPU that does not report a type
-/// degrades to [`DeviceKind::Other`] rather than guessing.
+/// degrades to [`DeviceKind::Other`] rather than guessing. An `NVIDIA` device (the
+/// `OpenVINO` NVIDIA plugin, which reports no `DEVICE_TYPE`) is a discrete GPU: the plugin
+/// drives CUDA GPUs with their own memory.
 fn classify_kind(name: &str, device_type: Option<&str>) -> DeviceKind {
     if name == "CPU" {
         return DeviceKind::Cpu;
     }
     if name.starts_with("NPU") {
         return DeviceKind::Npu;
+    }
+    if crate::nvidia::is_nvidia_device(name) {
+        return DeviceKind::DiscreteGpu;
     }
     if name.starts_with("GPU") {
         return match device_type {
@@ -379,6 +453,11 @@ fn resolve_tier(
     // Layer 1 — operator override (per-device config). Always wins.
     if let Some(&t) = overrides.get(name) {
         return (t, None);
+    }
+    // A device of the OpenVINO NVIDIA plugin is a CUDA GPU the plugin can actually run: the
+    // workhorse tier (unlike an NVIDIA card Intel's GPU plugin happens to enumerate, below).
+    if crate::nvidia::is_nvidia_device(name) {
+        return (DeviceTier::Heavy, None);
     }
     // Layer 2 — static heuristic table. The whole known fleet hits here.
     if let Some(t) = static_tier(full_name, kind) {

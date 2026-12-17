@@ -1,7 +1,7 @@
 //! D-04 S8: `rv start`/`rv stop` follow the server's log and wait as long as its stop may take.
 //! rv cannot depend on this crate (it would link `OpenVINO`), so it carries copies of the log
-//! texts and timeouts; this test fails if a copy drifts, and pins the shipped stopper timeouts
-//! (`TimeoutStopSec`) to the same bound.
+//! texts, the timeouts and the Windows stop event's name; this test fails if a copy drifts, and
+//! pins the shipped stopper timeouts (`TimeoutStopSec`) to the same bound.
 #![allow(clippy::unwrap_used)]
 
 use std::time::Duration;
@@ -18,6 +18,18 @@ fn rv_follows_the_servers_log_lines() {
         "rv stop would no longer see the stop wait"
     );
     assert_eq!(startup::PRELOAD_LOG, rv::commands::service::PRELOAD_LINE);
+}
+
+/// Windows has no SIGTERM: `rv stop` sets the server's named stop event, so both must spell its
+/// name the same way (rv carries a copy; it cannot link this crate).
+#[test]
+fn rv_names_the_servers_windows_stop_event() {
+    for pid in [1, 4242, u32::MAX] {
+        assert_eq!(
+            rv::commands::service::stop_event_name(pid),
+            rustedvino::win_stop::event_name(pid)
+        );
+    }
 }
 
 #[test]
