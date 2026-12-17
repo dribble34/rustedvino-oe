@@ -438,6 +438,13 @@ fn build_windows() {
     println!("cargo:rustc-link-lib=dylib=openvino_genai");
     println!("cargo:rustc-link-lib=dylib=openvino");
 
+    // ONNX Runtime's prebuilt Windows library imports DirectML.dll for its DirectML provider,
+    // which this server never registers (TTS runs on the CPU provider). Delay-loading it means
+    // the DLL is only looked for on first use - never - so no copy of it has to sit next to
+    // every executable (`ort`'s `copy-dylibs` is off, see Cargo.toml).
+    println!("cargo:rustc-link-arg=/DELAYLOAD:DirectML.dll");
+    println!("cargo:rustc-link-lib=dylib=delayimp");
+
     // ── stage the runtime DLLs for cargo run / cargo test ──────────────────
     // Cargo adds link-search directories inside the target dir to PATH when it
     // runs a binary or a test, so staging here makes `cargo run` work with no

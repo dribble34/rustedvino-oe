@@ -169,7 +169,18 @@ rubato = "0.16"
 # operator installs, never linked (src/pipelines/piper.rs, src/pipelines/kokoro.rs). The
 # `kokoro-tts` crate was removed in 0.9.2: it bundled espeak-ng-derived code (its dictionary and
 # phonemizer). Version pinned exactly (an `ort` release candidate).
-ort = "=2.0.0-rc.12"
+# The defaults minus `copy-dylibs`: on Windows that step copies the prebuilt runtime's
+# DirectML.dll into the target directory, and panics under cargo's newer build-dir layout
+# (`build/<crate>/<hash>/out`, Rust 1.100). Nothing here uses DirectML (TTS runs on ORT's CPU
+# provider), so build.rs delay-loads DirectML.dll instead: it is never needed at run time.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-native",
+    "api-24",
+] }
 
 # NFD decomposition for Piper voices: Piper feeds each Unicode codepoint of the
 # NFD-normalized espeak-ng IPA as one phoneme (src/pipelines/piper.rs).

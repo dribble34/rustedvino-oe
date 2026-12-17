@@ -53,13 +53,19 @@ if (-not (Test-Path -LiteralPath $server)) {
 
 # The runtime build.rs staged for this profile. Several build directories can exist (one per
 # build-script hash); the most recently written one belongs to the build that made the .exe.
-$runtime = Get-ChildItem -Path (Join-Path $out 'build') -Directory -Filter 'rustedvino-*' -ErrorAction SilentlyContinue |
+# Cargo's layout: build\rustedvino-<hash>\out, or build\rustedvino\<hash>\out since Rust 1.100.
+$buildDir = Join-Path $out 'build'
+$outDirs = @(
+    Get-ChildItem -Path $buildDir -Directory -Filter 'rustedvino-*' -ErrorAction SilentlyContinue
+    Get-ChildItem -Path (Join-Path $buildDir 'rustedvino') -Directory -ErrorAction SilentlyContinue
+)
+$runtime = $outDirs |
     ForEach-Object { Join-Path $_.FullName 'out\ov-runtime' } |
     Where-Object { Test-Path -LiteralPath (Join-Path $_ 'openvino.dll') } |
     Sort-Object { (Get-Item -LiteralPath (Join-Path $_ 'openvino.dll')).LastWriteTimeUtc } -Descending |
     Select-Object -First 1
 if (-not $runtime) {
-    [Console]::Error.WriteLine("error: no staged OpenVINO runtime under $out\build\rustedvino-*\out\ov-runtime - was the build run with RV_STAGE_DLLS=0?")
+    [Console]::Error.WriteLine("error: no staged OpenVINO runtime under $buildDir (rustedvino-*\out\ov-runtime or rustedvino\*\out\ov-runtime) - was the build run with RV_STAGE_DLLS=0?")
     exit 1
 }
 
